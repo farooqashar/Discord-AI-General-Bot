@@ -32,7 +32,7 @@ const STYLES = `
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --paper: #121528; --ink: #eceef8; --muted: #9aa1c2; --line: #2b3050; --field: #1a1e36; color-scheme: dark; }
+  :root { --paper: #121528; --ink: #eceef8; --muted: #9aa1c2; --line: #2b3050; --field: #1a1e36; --blue: #7a9dff; color-scheme: dark; }
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
@@ -60,22 +60,40 @@ header.top { display: flex; justify-content: space-between; align-items: baselin
 .today footer { margin-top: 26px; font-size: 1.15rem; font-weight: 600; }
 .today footer a { color: var(--muted); font-weight: 400; margin-left: 12px; }
 
-form.find { display: flex; gap: 10px; margin: 36px 0 16px; }
+.intro { color: var(--muted); max-width: 60ch; margin: 28px 0 0; }
+.intro a { color: var(--ink); }
+.panel {
+  margin: 36px 0 8px; padding: 22px 24px; background: var(--field); border: 1.5px solid var(--line); border-radius: 18px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px;
+}
+.panel .field { display: grid; gap: 8px; min-width: 0; }
+.panel .label { font-size: 0.92rem; font-weight: 700; }
+.panel .hint { color: var(--muted); font-weight: 400; }
+form.find { display: flex; gap: 10px; min-width: 0; }
+form.find button { flex: none; }
 form.find input[type=search] {
-  flex: 1 1 auto; min-width: 0; font: inherit; color: var(--ink); background: var(--field);
+  flex: 1 1 auto; width: 100%; min-width: 0; font: inherit; color: var(--ink); background: var(--paper);
   border: 1.5px solid var(--line); border-radius: 999px; padding: 10px 18px;
 }
 form.find button {
   font: inherit; font-weight: 700; color: var(--paper); background: var(--ink);
   border: 0; border-radius: 999px; padding: 10px 22px; cursor: pointer;
 }
-nav.filters { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline; margin-bottom: 8px; color: var(--muted); }
-nav.filters a { text-decoration: none; color: var(--muted); }
-nav.filters a[aria-current=true] { color: var(--ink); font-weight: 700; text-decoration: underline; text-decoration-color: var(--pink); text-decoration-thickness: 3px; }
-nav.filters .group { display: flex; flex-wrap: wrap; gap: 6px 16px; }
-nav.filters .gap { flex-basis: 100%; height: 0; }
-
-.count { color: var(--muted); font-size: 0.95rem; margin: 20px 0 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.chips a {
+  display: inline-block; text-decoration: none; color: var(--ink); background: var(--paper);
+  border: 1.5px solid var(--line); border-radius: 999px; padding: 5px 14px; font-size: 0.95rem;
+}
+.chips a:hover { border-color: var(--blue); color: var(--ink); }
+.chips a span { color: var(--muted); margin-left: 4px; }
+.chips a[aria-current=true] { background: var(--ink); border-color: var(--ink); color: var(--paper); font-weight: 700; }
+.chips a[aria-current=true] span { color: inherit; opacity: 0.7; }
+.status { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; margin: 26px 0 6px; }
+.status p { margin: 0; font-weight: 600; }
+.status a { color: var(--blue); font-weight: 700; }
+mark { background: color-mix(in srgb, var(--pink) 30%, transparent); color: inherit; border-radius: 3px; padding: 0 2px; }
+.wall footer a.person { color: var(--ink); font-weight: 600; text-decoration: none; }
+.wall footer a.person:hover { color: var(--blue); text-decoration: underline; }
 .wall { columns: 20rem; column-gap: 56px; padding-bottom: 80px; }
 .wall article { break-inside: avoid; padding: 26px 0 22px; border-top: 1px solid var(--line); }
 .wall blockquote { margin: 0; }
@@ -100,6 +118,8 @@ footer.site { color: var(--muted); font-size: 0.9rem; padding: 0 0 40px; }
   .wrap { padding: 0 16px; }
   .today { padding: 48px 0 44px; }
   .wall { column-gap: 0; }
+  .panel { padding: 18px 16px; }
+  form.find button { padding: 10px 16px; }
 }
 `;
 
@@ -149,10 +169,25 @@ export function dailyIndex(count, timeZone, date = new Date()) {
   return h % count;
 }
 
-function quoteCard(q, timeZone) {
+/** Escape text and wrap each case-insensitive match of `term` in <mark>. */
+export function highlight(text, term) {
+  if (!term) return escapeHtml(text);
+  const lower = text.toLowerCase();
+  const needle = term.toLowerCase();
+  let out = "";
+  let at = 0;
+  for (let i = lower.indexOf(needle); i !== -1; i = lower.indexOf(needle, at)) {
+    out += escapeHtml(text.slice(at, i)) + `<mark>${escapeHtml(text.slice(i, i + needle.length))}</mark>`;
+    at = i + needle.length;
+  }
+  return out + escapeHtml(text.slice(at));
+}
+
+function quoteCard(q, timeZone, { term, personHref }) {
+  const who = speakerOf(q);
   return `<article>
-<blockquote><p>“${escapeHtml(quoteText(q))}”</p></blockquote>
-<footer><strong>${escapeHtml(speakerOf(q))}</strong><span>${formatDate(q.posted_at, timeZone)}</span><a href="${messageLink(q)}">Open in Discord</a></footer>
+<blockquote><p>“${highlight(quoteText(q), term)}”</p></blockquote>
+<footer><a class="person" href="${escapeHtml(personHref(q.speaker ?? "Unknown"))}" title="See only ${escapeHtml(who)}'s quotes">${highlight(who, term)}</a><span>${formatDate(q.posted_at, timeZone)}</span><a href="${messageLink(q)}">Open in Discord</a></footer>
 </article>`;
 }
 
@@ -211,23 +246,53 @@ export async function renderQuoteBook(env, book, session, searchParams) {
     .all();
 
   const serverName = book.guild_name || "your server";
+  const filtered = Boolean(q || by);
+  const personHref = (name) => link({ by: name }, {});
   const sortLink = (value, label) =>
-    `<a href="${escapeHtml(link(params, { sort: value === "new" ? "" : value }))}" aria-current="${sort === value}">${label}</a>`;
-  const byLink = (name, label) =>
-    `<a href="${escapeHtml(link(params, { by: name }))}" aria-current="${by === (name ?? "")}">${escapeHtml(label)}</a>`;
+    `<li><a href="${escapeHtml(link(params, { sort: value === "new" ? "" : value }))}" aria-current="${sort === value}">${label}</a></li>`;
+  const byLink = (name, label, n) =>
+    `<li><a href="${escapeHtml(link(params, { by: name }))}" aria-current="${by === (name ?? "")}">${escapeHtml(label)}${n ? `<span>${n}</span>` : ""}</a></li>`;
 
-  const hero = today
+  // Today's quote is the welcome; once someone is searching, results come first.
+  const hero = today && !filtered
     ? `<section class="today"><p class="label">Quote of the day</p>
 <blockquote><p>“${escapeHtml(quoteText(today))}”</p></blockquote>
 <footer>${escapeHtml(speakerOf(today))}<a href="${messageLink(today)}">Open in Discord</a></footer></section>`
     : "";
 
-  const filtered = q || by;
-  const body = shown.length
-    ? `<p class="count">${filtered ? `${shown.length} ${shown.length === 1 ? "quote matches" : "quotes match"}` : `${total} ${total === 1 ? "quote" : "quotes"} saved`}${shown.length === PAGE_SIZE ? `, showing the first ${PAGE_SIZE}` : ""}</p>
-<section class="wall">${shown.map((quote) => quoteCard(quote, timeZone)).join("\n")}</section>`
+  const channelLink = `https://discord.com/channels/${book.guild_id}/${book.channel_id}`;
+  const intro = `<p class="intro">Every quote posted in <a href="${channelLink}">the quotes channel</a>, saved automatically. Search for words, or pick a person to see only what they said.</p>`;
+
+  const controls = total
+    ? `<section class="panel" aria-label="Find quotes">
+<div class="field"><label class="label" for="q">Search <span class="hint">words in a quote, or a name</span></label>
+<form class="find" method="get" role="search">
+<input id="q" type="search" name="q" value="${escapeHtml(q)}" placeholder="e.g. LIRR">
+${by ? `<input type="hidden" name="by" value="${escapeHtml(by)}">` : ""}${params.sort ? `<input type="hidden" name="sort" value="${escapeHtml(params.sort)}">` : ""}
+<button type="submit">Search</button>
+</form></div>
+<div class="field"><span class="label" id="who">Who said it${speakers.length >= 12 ? ` <span class="hint">(most quoted; search to find others)</span>` : ""}</span>
+<ul class="chips" aria-labelledby="who">${byLink(null, "Everyone")}${speakers.map((sp) => byLink(sp.name, speakerOf({ speaker: sp.name }), sp.n)).join("")}</ul></div>
+<div class="field"><span class="label" id="order">Order</span>
+<ul class="chips" aria-labelledby="order">${sortLink("new", "Newest first")}${sortLink("shuffle", "Shuffle")}</ul></div>
+</section>`
+    : "";
+
+  const plural = (n) => `${n} ${n === 1 ? "quote" : "quotes"}`;
+  const describe = [by ? `from <strong>${escapeHtml(speakerOf({ speaker: by === "Unknown" ? null : by }))}</strong>` : "", q ? `matching “<strong>${escapeHtml(q)}</strong>”` : ""]
+    .filter(Boolean)
+    .join(" ");
+  const capped = shown.length === PAGE_SIZE ? `, showing the first ${PAGE_SIZE}` : "";
+  const status = filtered
+    ? `<div class="status"><p>${shown.length ? `${shown.length === PAGE_SIZE ? `${PAGE_SIZE}+ quotes` : plural(shown.length)} ${describe}` : `No quotes ${describe}`}</p><a href="${escapeHtml(link({ sort: params.sort }, {}))}">Clear filters</a></div>`
     : total
-      ? `<p class="empty">No quotes match${q ? ` “${escapeHtml(q)}”` : ""}${by ? ` from ${escapeHtml(by)}` : ""}. <a href="?">Show every quote</a></p>`
+      ? `<div class="status"><p>All ${plural(total)}${capped}${sort === "shuffle" ? ", shuffled" : ", newest first"}</p></div>`
+      : "";
+
+  const body = shown.length
+    ? `<section class="wall">${shown.map((quote) => quoteCard(quote, timeZone, { term: q, personHref })).join("\n")}</section>`
+    : total
+      ? `<p class="empty">Try a different word, or <a href="?">show every quote</a>.</p>`
       : `<p class="empty">No quotes saved yet. Post one in the quotes channel, like <strong>"I'm not lost, the LIRR is" - Ashar</strong>, and it shows up here within a few minutes.</p>`;
 
   return html(
@@ -236,17 +301,10 @@ export async function renderQuoteBook(env, book, session, searchParams) {
       `<div class="wrap">
 <header class="top"><a class="brand" href="?">Quote Book <span>${escapeHtml(serverName)}</span></a>
 <span class="who">${escapeHtml(session.username ?? "")} <a href="/auth/logout">Sign out</a></span></header>
+${intro}
 ${hero}
-<form class="find" method="get" role="search">
-<input type="search" name="q" value="${escapeHtml(q)}" placeholder="Search quotes or people" aria-label="Search quotes or people">
-${by ? `<input type="hidden" name="by" value="${escapeHtml(by)}">` : ""}${params.sort ? `<input type="hidden" name="sort" value="${escapeHtml(params.sort)}">` : ""}
-<button type="submit">Search</button>
-</form>
-<nav class="filters" aria-label="Filter and sort">
-<div class="group">${sortLink("new", "Newest")}${sortLink("shuffle", "Shuffle")}</div>
-<span class="gap"></span>
-<div class="group">${byLink(null, "Everyone")}${speakers.map((s) => byLink(s.name, `${speakerOf({ speaker: s.name })} (${s.n})`)).join("")}</div>
-</nav>
+${controls}
+${status}
 ${body}
 <footer class="site">New quotes from the quotes channel appear within a few minutes.</footer>
 </div>`,

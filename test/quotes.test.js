@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { detectQuote, extractQuotes, formatQuote, quotes, syncQuoteBook } from "../src/commands/quotes.js";
 import { finishLogin, safeNext, startLogin } from "../src/web/auth.js";
-import { dailyIndex, escapeHtml, handleWeb } from "../src/web/quotes-site.js";
+import { dailyIndex, escapeHtml, handleWeb, highlight } from "../src/web/quotes-site.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -367,7 +367,7 @@ test("the site never shows raw <@id> mentions, even on quotes saved before they 
   const page = await res.text();
   assert.doesNotMatch(page, /&lt;@!?\d+&gt;|<@!?\d+>/);
   assert.match(page, /@someone stole my fries/);
-  assert.match(page, /<strong>Unknown<\/strong>/);
+  assert.match(page, /<a class="person" href="[^"]+" title="See only Unknown's quotes">Unknown<\/a>/);
   assert.equal(db.quotes.get("6").speaker, "<@42>", "rendering a page doesn't write to the database");
 });
 
@@ -525,4 +525,31 @@ test("the site dates quotes and rolls the quote of the day over in TIMEZONE", as
   assert.equal(dailyIndex(1000, "America/New_York", lateNy), dailyIndex(1000, "America/New_York", eveningNy));
   assert.equal(dailyIndex(1000, "UTC", lateNy), dailyIndex(1000, "UTC", nextDayNy));
   assert.notEqual(dailyIndex(1000, "America/New_York", lateNy), dailyIndex(1000, "America/New_York", nextDayNy));
+});
+
+test("search words are highlighted safely", () => {
+  assert.equal(highlight("I'm not LOST, lost", "lost"), "I&#39;m not <mark>LOST</mark>, <mark>lost</mark>");
+  assert.equal(highlight("<b>hi</b>", "b"), "&lt;<mark>b</mark>&gt;hi&lt;/<mark>b</mark>&gt;");
+  assert.equal(highlight("<script>", "<script>"), "<mark>&lt;script&gt;</mark>");
+  assert.equal(highlight("plain", ""), "plain");
+});
+
+test("the page labels its controls and shows how to clear filters", async () => {
+  const db = fakeDb();
+  db.books.set("123456789", { guild_id: "123456789", guild_name: "MIT friends", channel_id: "q" });
+  db.quotes.set("5", { message_id: "5", guild_id: "123456789", channel_id: "q", text: "I'm not lost, the LIRR is", speaker: "Ashar", posted_at: Date.now() });
+  mock([["/guilds/123456789/members/u1", () => ({ user: { id: "u1" } })]]);
+  const res = await handleWeb(new Request("https://bot.example/quotes/123456789", signedIn(db, ["123456789"])), { DB: db });
+  const page = await res.text();
+  assert.match(page, /Who said it/);
+  assert.match(page, /<label class="label" for="q">Search/);
+  assert.match(page, /Quote of the day/);
+  assert.match(page, /All 1 quote, newest first/);
+  assert.match(page, /href="https:\/\/discord\.com\/channels\/123456789\/q">the quotes channel/);
+
+  const filtered = await (await handleWeb(new Request("https://bot.example/quotes/123456789?q=lost&by=Ashar", signedIn(db, ["123456789"])), { DB: db })).text();
+  assert.doesNotMatch(filtered, /Quote of the day/, "results come first while filtering");
+  assert.match(filtered, /from <strong>Ashar<\/strong> matching “<strong>lost<\/strong>”/);
+  assert.match(filtered, />Clear filters</);
+  assert.match(filtered, /<mark>lost<\/mark>/);
 });
