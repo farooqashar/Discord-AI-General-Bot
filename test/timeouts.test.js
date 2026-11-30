@@ -11,8 +11,16 @@ afterEach(() => {
 });
 
 // Like a real fetch that never gets an answer: it only ends when aborted.
+// Node unrefs the timer behind AbortSignal.timeout(), so a ref'd interval keeps
+// the process alive until the abort fires; otherwise the runner cancels the test.
 const hang = (_url, init) =>
-  new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal.reason)));
+  new Promise((_, reject) => {
+    const keepAlive = setInterval(() => {}, 1000);
+    init?.signal?.addEventListener("abort", () => {
+      clearInterval(keepAlive);
+      reject(init.signal.reason);
+    });
+  });
 
 function mock(anthropic) {
   const calls = [];
