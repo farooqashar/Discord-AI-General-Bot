@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { detectQuote, extractQuotes, formatQuote, quotes, syncQuoteBook } from "../src/commands/quotes.js";
 import { finishLogin, safeNext, startLogin } from "../src/web/auth.js";
-import { dailyIndex, escapeHtml, handleWeb, highlight } from "../src/web/quotes-site.js";
+import { dailyIndex, escapeHtml, handleWeb, highlight, renderQuoteBook } from "../src/web/quotes-site.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -552,4 +552,42 @@ test("the page labels its controls and shows how to clear filters", async () => 
   assert.match(filtered, /from <strong>Ashar<\/strong> matching “<strong>lost<\/strong>”/);
   assert.match(filtered, />Clear filters</);
   assert.match(filtered, /<mark>lost<\/mark>/);
+});
+
+// node:sqlite runs the search's real SQL (Node 22.5+); the fake D1 above doesn't evaluate LIKE.
+const sqlite = await import("node:sqlite").catch(() => null);
+
+test("search matches %, _ and \\ literally, not as LIKE wildcards", { skip: !sqlite && "needs node:sqlite (Node 22.5+)" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  db.exec("CREATE TABLE quotes (message_id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT, text TEXT, speaker TEXT, posted_at INTEGER)");
+  const add = db.prepare("INSERT INTO quotes VALUES (?, '1', 'q', ?, ?, ?)");
+  [
+    ["1", "50% off bagels", "Jo"],
+    ["2", "I ate 500 bagels", "Sam"],
+    ["3", "snake_case forever", "Ashar"],
+    ["4", "snakescase is not a thing", "Ashar"],
+    ["5", "saved it to C:\\temp", "Lee"],
+    ["6", "nothing special", "Under_score"],
+  ].forEach(([id, text, speaker], i) => add.run(id, text, speaker, i));
+  const d1 = {
+    prepare(sql) {
+      const stmt = (args) => ({
+        bind: (...a) => stmt(a),
+        all: async () => ({ results: db.prepare(sql).all(...args) }),
+        first: async () => db.prepare(sql).get(...args) ?? null,
+      });
+      return stmt([]);
+    },
+  };
+  const search = async (q) => {
+    const page = await (await renderQuoteBook({ DB: d1 }, { guild_id: "1" }, {}, new URLSearchParams({ q }))).text();
+    return [...page.matchAll(/<blockquote><p>“(.*?)”/g)].map((m) => m[1].replace(/<\/?mark>/g, "")).sort();
+  };
+  assert.deepEqual(await search("50%"), ["50% off bagels"]);
+  assert.deepEqual(await search("%"), ["50% off bagels"]);
+  assert.deepEqual(await search("_"), ["nothing special", "snake_case forever"]);
+  assert.deepEqual(await search("snake_case"), ["snake_case forever"]);
+  assert.deepEqual(await search("\\"), ["saved it to C:\\temp"]);
+  assert.deepEqual(await search("bagels"), ["50% off bagels", "I ate 500 bagels"]);
+  assert.match(await (await renderQuoteBook({ DB: d1 }, { guild_id: "1" }, {}, new URLSearchParams({ q: "50%" }))).text(), /<mark>50%<\/mark>/);
 });

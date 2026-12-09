@@ -228,8 +228,10 @@ export async function renderQuoteBook(env, book, session, searchParams) {
   const where = ["guild_id = ?"];
   const args = [book.guild_id];
   if (q) {
-    where.push("(text LIKE ? OR speaker LIKE ?)");
-    args.push(`%${q}%`, `%${q}%`);
+    // Escape LIKE's wildcards so "_" or "50%" match literally, like highlight() does.
+    const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    where.push("(text LIKE ? ESCAPE '\\' OR speaker LIKE ? ESCAPE '\\')");
+    args.push(like, like);
   }
   if (by) {
     if (by === "Unknown") where.push("speaker IS NULL");
