@@ -13,3 +13,8 @@ DISCORD_GUILD_ID=
 
 # console.anthropic.com → API Keys
 ANTHROPIC_API_KEY=
+
+# Discord Developer Portal → your app → OAuth2 → Client Secret
+# Only needed for "Sign in with Discord" on the Quote Book site. For local sign-in,
+# also add http://localhost:8787/auth/callback under OAuth2 → Redirects.
+DISCORD_CLIENT_SECRET=
