@@ -16,7 +16,7 @@ import {
   getSubcommand,
   sendChannelMessage,
 } from "../discord.js";
-import { WEEKDAYS, formatTime, initialLastSent, isDue, localNow, parseScheduleTime } from "../schedule.js";
+import { WEEKDAYS, dueInOrder, formatTime, initialLastSent, localNow, parseScheduleTime } from "../schedule.js";
 import { computeStats, fetchServerMessages, isPublicChannel } from "./stats.js";
 
 const DEFAULT_TIME = "6pm";
@@ -215,10 +215,11 @@ export async function postDueWrapped(env, { now = localNow(env.TIMEZONE || "Amer
   if (!env.DB) return 0;
   await ensureTable(env);
   const { results } = await env.DB.prepare("SELECT * FROM wrapped").all();
-  const next = results.find((w) => isDue(w, now));
-  if (!next) return 0;
+  const [due] = dueInOrder(results, now);
+  if (!due) return 0;
+  const next = due.row;
 
-  await env.DB.prepare("UPDATE wrapped SET last_sent = ? WHERE channel_id = ?").bind(now.date, next.channel_id).run();
+  await env.DB.prepare("UPDATE wrapped SET last_sent = ? WHERE channel_id = ?").bind(due.date, next.channel_id).run();
   try {
     const content = await buildWrapped(env, {
       guildId: next.guild_id,

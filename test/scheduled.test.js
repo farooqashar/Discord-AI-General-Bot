@@ -3,7 +3,7 @@ import { afterEach, test } from "node:test";
 import { buildDigest, digest, postDueDigests, tidyDigest } from "../src/commands/digest.js";
 import { buildWrapped, postDueWrapped, wrapped } from "../src/commands/wrapped.js";
 import worker, { SCHEDULED_POSTS_CRON } from "../src/index.js";
-import { initialLastSent, isDue, localNow, parseScheduleTime, parseTime } from "../src/schedule.js";
+import { dueDate, dueInOrder, initialLastSent, isDue, localNow, parseScheduleTime, parseTime } from "../src/schedule.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -106,6 +106,77 @@ test("a schedule is due once per day, after its time, on its day", () => {
   // Setting up at 9:30 for 8am shouldn't post immediately; for 10am it should wait until 10.
   assert.equal(initialLastSent({ frequency: "daily", hour: 8, minute: 0 }, sunday930), "2026-11-15");
   assert.equal(initialLastSent({ frequency: "daily", hour: 10, minute: 0 }, sunday930), null);
+});
+
+test("a post that didn't fit before midnight stays due for an hour, for the date it was due", () => {
+  const late = { frequency: "daily", hour: 23, minute: 55, last_sent: "2026-11-14" };
+  const sunday2355 = { date: "2026-11-15", day: 15, weekday: 0, minutes: 23 * 60 + 55 };
+  const monday0000 = { date: "2026-11-16", day: 16, weekday: 1, minutes: 0 };
+  const monday0055 = { ...monday0000, minutes: 55 };
+  const monday0100 = { ...monday0000, minutes: 60 };
+  assert.equal(dueDate(late, sunday2355), "2026-11-15");
+  assert.equal(dueDate(late, monday0000), "2026-11-15", "still due after midnight, for Sunday");
+  assert.equal(dueDate(late, monday0055), "2026-11-15");
+  assert.equal(dueDate(late, monday0100), null, "more than an hour after its time, it waits for tonight");
+  assert.equal(dueDate({ ...late, last_sent: "2026-11-15" }, monday0000), null, "already sent for Sunday");
+  // Sent for Sunday just after midnight: Monday's own 11:55pm still goes out.
+  assert.equal(dueDate({ ...late, last_sent: "2026-11-15" }, { ...monday0000, minutes: 23 * 60 + 55 }), "2026-11-16");
+  // An 8am post missed for a whole day (an outage) isn't sent late; it waits for 8am, as before.
+  assert.equal(dueDate({ frequency: "daily", hour: 8, minute: 0, last_sent: "2026-11-14" }, monday0000), null);
+
+  const sundayWrapped = { frequency: "weekly", weekday: 0, hour: 23, minute: 55, last_sent: null };
+  assert.equal(dueDate(sundayWrapped, { ...monday0000, minutes: 5 }), "2026-11-15");
+  assert.equal(dueDate(sundayWrapped, { ...monday0000, minutes: 23 * 60 + 55 }), null, "not again on Monday night");
+  const monthly = { frequency: "monthly", hour: 23, minute: 55, last_sent: "2026-11-01" };
+  assert.equal(dueDate(monthly, { date: "2026-12-02", day: 2, weekday: 3, minutes: 0 }), "2026-12-01");
+  assert.equal(dueDate(monthly, { date: "2026-12-01", day: 1, weekday: 2, minutes: 0 }), null, "not before its time on the 1st");
+  assert.equal(dueDate({ ...monthly, last_sent: "2026-11-30" }, { date: "2027-01-01", day: 1, weekday: 5, minutes: 0 }), null);
+
+  // Set up just after midnight for 11:55pm: it doesn't post now, and does post tonight.
+  const lastSent = initialLastSent({ frequency: "daily", hour: 23, minute: 55 }, { ...monday0000, minutes: 2 });
+  assert.equal(lastSent, "2026-11-15");
+  assert.ok(isDue({ frequency: "daily", hour: 23, minute: 55, last_sent: lastSent }, { ...monday0000, minutes: 23 * 60 + 55 }));
+});
+
+test("two auto-pins at 11:55pm with one per run both go out every night", () => {
+  // The real clock and cap: 5-minute runs for 3 nights, one auto-pin per run (runDueAutoPins' limit).
+  const pins = [
+    { channel_id: "A", hour: 23, minute: 55, last_sent: "2026-11-14" },
+    { channel_id: "B", hour: 23, minute: 55, last_sent: "2026-11-14" },
+  ];
+  const sent = { A: [], B: [] };
+  for (let t = Date.parse("2026-11-15T05:00:00Z"); t <= Date.parse("2026-11-18T05:30:00Z"); t += 5 * 60000) {
+    const now = localNow("America/New_York", new Date(t));
+    for (const { row, date } of dueInOrder(pins, now, (p) => ({ frequency: "daily", ...p })).slice(0, 1)) {
+      row.last_sent = date;
+      sent[row.channel_id].push(`${date} ran ${now.date} ${now.minutes}`);
+    }
+  }
+  assert.deepEqual(sent.A, ["2026-11-15 ran 2026-11-15 1435", "2026-11-16 ran 2026-11-16 1435", "2026-11-17 ran 2026-11-17 1435"]);
+  assert.deepEqual(sent.B, ["2026-11-15 ran 2026-11-16 0", "2026-11-16 ran 2026-11-17 0", "2026-11-17 ran 2026-11-18 0"]);
+});
+
+test("a Wrapped due at 11:55pm no longer pushes that night's digests to the next day", async () => {
+  const db = fakeDb();
+  const calls = mock([
+    ["anthropic", () => ({ stop_reason: "end_turn", content: [{ type: "tool_use", name: "wrapped", input: { recap: "Busy week.", funniest_index: -1 } }, { type: "text", text: "- [A](<https://a>) b" }] })],
+    ...serverFixture(Date.now()),
+  ]);
+  db.tables.wrapped.set("bot", { channel_id: "bot", guild_id: "g", frequency: "weekly", weekday: 0, hour: 23, minute: 55, last_sent: null });
+  for (const id of ["d1", "d2", "d3", "d4", "d5", "d6"]) {
+    db.tables.digests.set(id, { channel_id: id, topics: "x", hour: 23, minute: 55, last_sent: "2026-11-14" });
+  }
+  // runScheduledPosts: a run that posts a Wrapped does nothing else.
+  const run = async (now) => ((await postDueWrapped({ DB: db }, { now })) ? "wrapped" : await postDueDigests({ DB: db }, { now }));
+  assert.equal(await run({ date: "2026-11-15", day: 15, weekday: 0, minutes: 23 * 60 + 55 }), "wrapped");
+  assert.equal(await run({ date: "2026-11-16", day: 16, weekday: 1, minutes: 0 }), 5);
+  assert.equal(await run({ date: "2026-11-16", day: 16, weekday: 1, minutes: 5 }), 1);
+  assert.equal(await run({ date: "2026-11-16", day: 16, weekday: 1, minutes: 10 }), 0);
+  assert.deepEqual([...db.tables.digests.values()].map((d) => d.last_sent), Array(6).fill("2026-11-15"));
+  assert.equal(db.tables.wrapped.get("bot").last_sent, "2026-11-15");
+  assert.equal(calls.filter((c) => c.method === "POST" && /\/channels\/d\d\/messages$/.test(c.url)).length, 6);
+  // Monday night they all post again, for Monday.
+  assert.equal(await run({ date: "2026-11-16", day: 16, weekday: 1, minutes: 23 * 60 + 55 }), 5);
 });
 
 // --- /digest ---
