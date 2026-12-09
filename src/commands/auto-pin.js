@@ -19,7 +19,7 @@ import {
   sendChannelMessage,
   targetChannel,
 } from "../discord.js";
-import { formatTime, initialLastSent, isDue, localNow, parseScheduleTime } from "../schedule.js";
+import { dueInOrder, formatTime, initialLastSent, localNow, parseScheduleTime } from "../schedule.js";
 import { hiddenNote, visibleRows } from "../visibility.js";
 
 const DEFAULT_TIME = "11pm";
@@ -196,11 +196,11 @@ export async function runDueAutoPins(env, { limit = 1, now = localNow(env.TIMEZO
   if (!env.DB) return 0;
   await ensureTable(env);
   const { results } = await env.DB.prepare("SELECT * FROM auto_pins").all();
-  const due = results.filter((p) => isDue({ frequency: "daily", ...p }, now)).slice(0, limit);
+  const due = dueInOrder(results, now, (r) => ({ frequency: "daily", ...r })).slice(0, limit);
 
-  for (const p of due) {
+  for (const { row: p, date } of due) {
     // Claim it first so an overlapping run can't pin twice.
-    await env.DB.prepare("UPDATE auto_pins SET last_sent = ? WHERE channel_id = ?").bind(now.date, p.channel_id).run();
+    await env.DB.prepare("UPDATE auto_pins SET last_sent = ? WHERE channel_id = ?").bind(date, p.channel_id).run();
     try {
       const matches = await findMatches(env, p.channel_id, p.rule, p.max_pins);
       if (!matches.length) continue;

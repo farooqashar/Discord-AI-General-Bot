@@ -11,7 +11,7 @@ import {
   invokingUser,
   sendChannelMessage,
 } from "../discord.js";
-import { formatTime, initialLastSent, isDue, localNow, parseScheduleTime } from "../schedule.js";
+import { dueInOrder, formatTime, initialLastSent, localNow, parseScheduleTime } from "../schedule.js";
 
 const DEFAULT_TIME = "9am";
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -174,14 +174,15 @@ export async function postDueBirthdays(env, { limit = 5, now = localNow(env.TIME
   if (!env.DB) return 0;
   await ensureTables(env);
   const { results: servers } = await env.DB.prepare("SELECT * FROM birthday_settings").all();
-  const due = servers.filter((s) => isDue({ frequency: "daily", ...s }, now)).slice(0, limit);
+  const due = dueInOrder(servers, now, (r) => ({ frequency: "daily", ...r })).slice(0, limit);
 
   let posted = 0;
-  for (const s of due) {
+  for (const { row: s, date } of due) {
     // Claim the day first so an overlapping run can't wish twice.
-    await env.DB.prepare("UPDATE birthday_settings SET last_sent = ? WHERE guild_id = ?").bind(now.date, s.guild_id).run();
+    await env.DB.prepare("UPDATE birthday_settings SET last_sent = ? WHERE guild_id = ?").bind(date, s.guild_id).run();
     const { results } = await env.DB.prepare("SELECT * FROM birthdays WHERE guild_id = ?").bind(s.guild_id).all();
-    const people = birthdaysOn(results, now.date).slice(0, MAX_WISHES_PER_POST);
+    // The day it was due: wishes held over past midnight are still for yesterday's birthdays.
+    const people = birthdaysOn(results, date).slice(0, MAX_WISHES_PER_POST);
     if (!people.length) continue;
 
     const mentions = people.map((p) => `<@${p.user_id}>`);

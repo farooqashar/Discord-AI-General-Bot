@@ -10,7 +10,7 @@ import {
   getSubcommand,
   sendChannelMessage,
 } from "../discord.js";
-import { formatTime, initialLastSent, isDue, localNow, parseScheduleTime } from "../schedule.js";
+import { dueInOrder, formatTime, initialLastSent, localNow, parseScheduleTime } from "../schedule.js";
 import { hiddenNote, visibleRows } from "../visibility.js";
 
 const MAX_BULLETS = 5;
@@ -131,10 +131,10 @@ export async function postDueDigests(env, { limit = 5, now = localNow(env.TIMEZO
   if (!env.DB) return 0;
   await ensureTable(env);
   const { results } = await env.DB.prepare("SELECT * FROM digests").all();
-  const due = results.filter((d) => isDue({ frequency: "daily", ...d }, now)).slice(0, limit);
-  for (const d of due) {
+  const due = dueInOrder(results, now, (r) => ({ frequency: "daily", ...r })).slice(0, limit);
+  for (const { row: d, date } of due) {
     // Claim it first so an overlapping run can't post it twice.
-    await env.DB.prepare("UPDATE digests SET last_sent = ? WHERE channel_id = ?").bind(now.date, d.channel_id).run();
+    await env.DB.prepare("UPDATE digests SET last_sent = ? WHERE channel_id = ?").bind(date, d.channel_id).run();
     try {
       await sendChannelMessage(env, d.channel_id, { content: await buildDigest(env, d.topics), allowed_mentions: NO_MENTIONS });
     } catch (err) {
