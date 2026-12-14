@@ -554,6 +554,17 @@ test("the page labels its controls and shows how to clear filters", async () => 
   assert.match(filtered, /<mark>lost<\/mark>/);
 });
 
+test("long unbroken words in quotes wrap instead of widening the page", async () => {
+  const db = fakeDb();
+  db.quotes.set("5", { message_id: "5", guild_id: "1", channel_id: "q", text: "HAHAHAHAHAHAHAHAHAHAHAHAHAHAHA I can't breathe", speaker: "Mo", posted_at: Date.now() });
+  const page = await (await renderQuoteBook({ DB: db }, { guild_id: "1" }, {}, new URLSearchParams())).text();
+  for (const rule of [".today blockquote p", ".wall blockquote p"]) {
+    const start = page.indexOf(`${rule} {`);
+    assert.ok(start !== -1, `${rule} is styled`);
+    assert.match(page.slice(start, page.indexOf("}", start)), /overflow-wrap: anywhere/, `${rule} wraps long words`);
+  }
+});
+
 // node:sqlite runs the search's real SQL (Node 22.5+); the fake D1 above doesn't evaluate LIKE.
 const sqlite = await import("node:sqlite").catch(() => null);
 
