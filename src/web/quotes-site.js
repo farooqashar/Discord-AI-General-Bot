@@ -56,6 +56,7 @@ header.top { display: flex; justify-content: space-between; align-items: baselin
 .today blockquote p {
   margin: 0; max-width: 15ch; font-weight: 800; font-size: clamp(2.4rem, 7vw, 5.6rem); line-height: 0.98; letter-spacing: -0.035em;
   text-shadow: 0.045em 0.035em 0 var(--pink), -0.03em -0.02em 0 var(--blue);
+  overflow-wrap: anywhere; /* a long unbroken word ("HAHAHAHAHA…") wraps instead of widening the page */
 }
 .today footer { margin-top: 26px; font-size: 1.15rem; font-weight: 600; }
 .today footer a { color: var(--muted); font-weight: 400; margin-left: 12px; }
@@ -97,7 +98,7 @@ mark { background: color-mix(in srgb, var(--pink) 30%, transparent); color: inhe
 .wall { columns: 20rem; column-gap: 56px; padding-bottom: 80px; }
 .wall article { break-inside: avoid; padding: 26px 0 22px; border-top: 1px solid var(--line); }
 .wall blockquote { margin: 0; }
-.wall blockquote p { margin: 0; font-size: 1.32rem; line-height: 1.32; font-weight: 600; letter-spacing: -0.01em; }
+.wall blockquote p { margin: 0; font-size: 1.32rem; line-height: 1.32; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .wall footer { margin-top: 10px; color: var(--muted); font-size: 0.95rem; display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .wall footer strong { color: var(--ink); font-weight: 600; }
 
