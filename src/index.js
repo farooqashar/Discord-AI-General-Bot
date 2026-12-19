@@ -35,10 +35,12 @@ import {
   UserFacingError,
   editOriginal,
   getOption,
+  invokingUser,
   verifyDiscordRequest,
 } from "./discord.js";
 import { registerCommands, syncCommandsIfChanged } from "./register.js";
 import { AiTimeoutError, withAiDeadline } from "./claude.js";
+import { pruneAiUsage } from "./usage.js";
 
 export const HANDLERS = {
   ask,
@@ -98,6 +100,7 @@ export async function runScheduledPosts(env) {
   } catch (err) {
     console.error("Scheduled posts failed:", err);
   }
+  await pruneAiUsage(env).catch((err) => console.error("Pruning AI usage counts failed:", err));
 }
 
 // Commands whose `channel` option reads another channel and posts what it
@@ -137,6 +140,12 @@ export async function replyFlags(interaction, env) {
   }
 }
 
+/** Is the bot allowed to run commands here? Set ALLOWED_GUILD_IDS to limit it to your own servers. */
+export function guildAllowed(env, guildId) {
+  const allowed = String(env.ALLOWED_GUILD_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+  return !allowed.length || allowed.includes(guildId);
+}
+
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
 
@@ -146,7 +155,9 @@ export const COMMAND_AI_BUDGET_MS = 25_000;
 
 async function runCommand(handler, interaction, env) {
   try {
-    await handler(interaction, withAiDeadline(env, COMMAND_AI_BUDGET_MS));
+    // AI requests this command makes count against the caller's and the server's daily caps.
+    const aiUsage = { userId: invokingUser(interaction)?.id, guildId: interaction.guild_id };
+    await handler(interaction, withAiDeadline({ ...env, aiUsage }, COMMAND_AI_BUDGET_MS));
   } catch (err) {
     // Full details go to the Cloudflare logs; Discord only gets a friendly message.
     console.error(`/${interaction.data.name} failed:`, err);
@@ -193,6 +204,12 @@ export default {
         return json({
           type: ResponseType.CHANNEL_MESSAGE,
           data: { content: "I don't know that command.", flags: EPHEMERAL },
+        });
+      }
+      if (!guildAllowed(env, interaction.guild_id)) {
+        return json({
+          type: ResponseType.CHANNEL_MESSAGE,
+          data: { content: "I'm not available here.", flags: EPHEMERAL },
         });
       }
       // Discord needs an answer within 3 seconds, so reply "thinking…" now

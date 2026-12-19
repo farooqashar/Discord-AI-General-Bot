@@ -129,9 +129,9 @@ export async function pollMentions(env) {
   if (!env.DB || !env.DISCORD_APP_ID) return;
   await ensureTable(env);
   const botId = env.DISCORD_APP_ID;
-  const { results: channels } = await env.DB.prepare("SELECT channel_id, last_seen_id FROM watched_channels").all();
+  const { results: channels } = await env.DB.prepare("SELECT channel_id, guild_id, last_seen_id FROM watched_channels").all();
 
-  for (const { channel_id: channelId, last_seen_id: lastSeen } of channels) {
+  for (const { channel_id: channelId, guild_id: guildId, last_seen_id: lastSeen } of channels) {
     try {
       const fresh = await discordApi(env, `/channels/${channelId}/messages?limit=50&after=${lastSeen || "0"}`);
       if (!fresh.length) continue;
@@ -144,7 +144,9 @@ export async function pollMentions(env) {
 
       const forBot = ordered.filter((m) => isForBot(m, botId)).slice(-MAX_REPLIES_PER_CHANNEL_PER_RUN);
       for (const message of forBot) {
-        await answer(env, channelId, message, botId).catch((err) =>
+        // The answer counts against the asker's and the server's daily AI caps.
+        const aiUsage = { userId: message.author?.id, guildId: guildId ?? message.guild_id };
+        await answer({ ...env, aiUsage }, channelId, message, botId).catch((err) =>
           console.error(`Couldn't answer message ${message.id} in ${channelId}:`, err),
         );
       }

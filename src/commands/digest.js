@@ -15,6 +15,8 @@ import { hiddenNote, visibleRows } from "../visibility.js";
 
 const MAX_BULLETS = 5;
 const DEFAULT_TIME = "8am";
+// Each digest runs a paid web search every day.
+export const MAX_PER_SERVER = 10;
 
 const SYSTEM = (timeZone) => `You write a very short daily digest for a Discord channel. ${describeNow(timeZone)}
 Search the web for what's new or happening today on the given topics, then reply with ONLY bullet points:
@@ -78,6 +80,12 @@ export async function digest(interaction, env) {
     const topics = getOption(interaction, "topics").trim();
     const time = parseScheduleTime(getOption(interaction, "time") ?? DEFAULT_TIME);
     const lastSent = initialLastSent({ frequency: "daily", ...time }, localNow(timeZone));
+    const { results: existing } = await env.DB.prepare("SELECT channel_id FROM digests WHERE guild_id = ?")
+      .bind(interaction.guild_id ?? "")
+      .all();
+    if (existing.filter((d) => d.channel_id !== channelId).length >= MAX_PER_SERVER) {
+      throw new UserFacingError(`This server already has ${MAX_PER_SERVER} daily digests. Stop one with \`/digest off\` first.`);
+    }
     await env.DB.prepare(
       `INSERT INTO digests (channel_id, guild_id, topics, hour, minute, last_sent, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(channel_id) DO UPDATE SET topics = excluded.topics, hour = excluded.hour,

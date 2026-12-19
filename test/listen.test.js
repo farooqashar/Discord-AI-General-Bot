@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { isForBot, listen, pollMentions } from "../src/commands/listen.js";
+import { allowAiUsage } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -12,13 +13,13 @@ const BOT = "bot";
 /** A tiny in-memory stand-in for the D1 watched_channels table. */
 function fakeDb(rows = []) {
   const table = new Map(rows.map((r) => [r.channel_id, { ...r }]));
-  return {
+  return allowAiUsage({
     table,
     prepare: (sql) => ({
       bind: (...args) => stmt(sql, args),
       ...stmt(sql, []),
     }),
-  };
+  });
   function stmt(sql, args) {
     return {
       run: async () => {
