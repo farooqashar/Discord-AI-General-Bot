@@ -301,6 +301,19 @@ test("/quotes setup needs a public channel and imports history", async () => {
     quotes({ ...setup("q"), member: { user: { id: "x" }, permissions: READ } }, { DB: db }),
     /Only people who can manage channels/,
   );
+
+  // Private threads and threads under private parents are also rejected when channel is omitted.
+  mock([
+    ["/guilds/g", () => ({ id: "g", name: "MIT friends", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/priv-thread/messages", () => assert.fail("never reads a private thread")],
+    ["/channels/priv-thread", () => ({ id: "priv-thread", type: 12, parent_id: "q" })],
+    ["/channels/staff-thread/messages", () => assert.fail("never reads a thread under a private channel")],
+    ["/channels/staff-thread", () => ({ id: "staff-thread", type: 11, parent_id: "staff" })],
+    ["/channels/staff", () => ({ id: "staff", permission_overwrites: [{ id: "g", type: 0, allow: "0", deny: String(1n << 10n) }] })],
+  ]);
+  const setupHere = (channel_id) => ({ ...base, channel_id, data: { name: "quotes", options: [{ type: 1, name: "setup", options: [] }] } });
+  await assert.rejects(quotes(setupHere("priv-thread"), { DB: db }), /needs a channel everyone in the server can see/);
+  await assert.rejects(quotes(setupHere("staff-thread"), { DB: db }), /needs a channel everyone in the server can see/);
 });
 
 test("formats a quote for Discord with a link and no pings", () => {

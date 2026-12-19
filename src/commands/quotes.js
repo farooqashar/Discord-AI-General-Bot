@@ -18,7 +18,7 @@ import {
   getOption,
   getSubcommand,
 } from "../discord.js";
-import { channelIsPublic, isPublicChannel } from "./stats.js";
+import { channelIsPublic } from "./stats.js";
 
 const BACKFILL_MESSAGES = 500;
 // Older history is imported a bit at a time on the 5-minute runs, so a big
@@ -394,11 +394,11 @@ export async function quotes(interaction, env) {
   if (action === "setup") {
     const channelId = getOption(interaction, "channel") ?? interaction.channel_id;
     // Everyone in the server can open the website, so the channel must be one everyone can see.
-    const [guild, channel] = await Promise.all([
+    const [guild, isPublic] = await Promise.all([
       discordApi(env, `/guilds/${guildId}`),
-      discordApi(env, `/channels/${channelId}`),
+      channelIsPublic(env, guildId, channelId),
     ]);
-    if (!isPublicChannel(guild, channel)) {
+    if (!isPublic) {
       throw new UserFacingError("🔒 The Quote Book needs a channel everyone in the server can see, since all members can open its website.");
     }
     await env.DB.prepare(
