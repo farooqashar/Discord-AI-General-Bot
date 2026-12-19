@@ -155,7 +155,15 @@ export async function autoPin(interaction, env) {
       `INSERT INTO auto_pins (channel_id, guild_id, rule, hour, minute, report_channel_id, last_sent, created_by, max_pins)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(channel_id) DO UPDATE SET rule = excluded.rule, hour = excluded.hour, minute = excluded.minute,
-         report_channel_id = excluded.report_channel_id, last_sent = excluded.last_sent, max_pins = excluded.max_pins,
+         report_channel_id = excluded.report_channel_id, max_pins = excluded.max_pins,
+         last_sent = CASE
+           WHEN auto_pins.pending_pins IS NOT NULL
+             AND auto_pins.rule IS excluded.rule
+             AND COALESCE(auto_pins.max_pins, ${DEFAULT_MAX_PINS}) IS excluded.max_pins
+             AND (excluded.last_sent IS NULL OR (auto_pins.last_sent IS NOT NULL AND auto_pins.last_sent >= excluded.last_sent))
+           THEN auto_pins.last_sent
+           ELSE excluded.last_sent
+         END,
          pending_pins = CASE
            WHEN auto_pins.rule IS NOT excluded.rule OR COALESCE(auto_pins.max_pins, ${DEFAULT_MAX_PINS}) IS NOT excluded.max_pins THEN NULL
            ELSE auto_pins.pending_pins

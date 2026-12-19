@@ -22,13 +22,19 @@ function fakeDb() {
         if (prev && /ON CONFLICT/i.test(sql)) {
           const updateClause = sql.split(/DO UPDATE SET/i)[1] ?? "";
           let pending_pins = prev.pending_pins ?? null;
+          let last_sent = next.last_sent;
+          const selectionChanged = prev.rule !== next.rule || (prev.max_pins ?? 5) !== next.max_pins;
           if (/pending_pins\s*=\s*NULL/i.test(updateClause)) {
             pending_pins = null;
           } else if (/pending_pins\s*=\s*CASE/i.test(updateClause)) {
-            const changed = prev.rule !== next.rule || (prev.max_pins ?? 5) !== next.max_pins;
-            pending_pins = changed ? null : (prev.pending_pins ?? null);
+            pending_pins = selectionChanged ? null : (prev.pending_pins ?? null);
           }
-          table.set(args[0], { ...prev, ...next, pending_pins });
+          if (/last_sent\s*=\s*CASE/i.test(updateClause) && prev.pending_pins != null && !selectionChanged) {
+            if (next.last_sent == null || (prev.last_sent != null && prev.last_sent >= next.last_sent)) {
+              last_sent = prev.last_sent;
+            }
+          }
+          table.set(args[0], { ...prev, ...next, last_sent, pending_pins });
         } else {
           table.set(args[0], next);
         }
@@ -397,6 +403,50 @@ test("editing only the report channel keeps queued pins and sends the report to 
   assert.equal(finishCalls.filter((c) => c.method === "PUT").length, 25 - PINS_PER_RUN);
   assert.ok(finishCalls.some((c) => c.method === "POST" && c.url.endsWith("/channels/new-report/messages")), "report goes to new channel");
   assert.ok(!finishCalls.some((c) => c.method === "POST" && c.url.endsWith("/channels/old-report/messages")), "old report channel not used");
+});
+
+test("rescheduling later the same day mid-batch does not trigger a second run that day", async () => {
+  const db = fakeDb();
+  const earlyNow = { date: "2026-11-16", day: 16, weekday: 1, minutes: 20 * 60 + 2 };
+  db.table.set("general", {
+    channel_id: "general", guild_id: "g", rule: "restaurant recs", hour: 20, minute: 0, report_channel_id: "bot", last_sent: null, max_pins: 30,
+  });
+  mock([
+    ai(Array.from({ length: 25 }, (_, i) => i)),
+    ["/channels/general/messages/pins/", () => new Response(null, { status: 204 })],
+    ["/channels/general/messages", () => lots(25)],
+  ]);
+  await runDueAutoPins({ DB: db }, { now: earlyNow });
+  assert.equal(db.table.get("general").last_sent, "2026-11-16");
+  assert.equal(JSON.parse(db.table.get("general").pending_pins).ids.length, 25 - PINS_PER_RUN);
+
+  // Move time later the same day (11:55pm) while keeping the same rule and max.
+  mock([]);
+  await autoPin(
+    interaction("setup", [
+      { name: "channel", value: "general" },
+      { name: "rule", value: "restaurant recs" },
+      { name: "time", value: "11:55pm" },
+      { name: "report", value: "bot" },
+      { name: "max", value: 30 },
+    ]),
+    { DB: db, TIMEZONE: "America/New_York" },
+  );
+  assert.equal(db.table.get("general").last_sent, "2026-11-16", "today's run stays claimed");
+
+  // Finish the remaining batch, then verify the new 11:55pm time does not start a second run today.
+  const finishCalls = mock([
+    ai(Array.from({ length: 25 }, (_, i) => i)),
+    ["/channels/general/messages/pins/", () => new Response(null, { status: 204 })],
+    ["/channels/general/messages", () => lots(25)],
+  ]);
+  await runDueAutoPins({ DB: db }, { now: earlyNow });
+  assert.equal(db.table.get("general").pending_pins, null);
+  assert.equal(finishCalls.filter((c) => c.method === "PUT").length, 25 - PINS_PER_RUN);
+
+  const laterToday = { date: "2026-11-16", day: 16, weekday: 1, minutes: 23 * 60 + 55 };
+  assert.equal(await runDueAutoPins({ DB: db }, { now: laterToday }), 0, "no second run on the same day");
+  assert.equal(finishCalls.filter((c) => c.url.includes("anthropic")).length, 0);
 });
 
 test("queued batches do not crowd out other late-night channels past the midnight grace period", async () => {
