@@ -18,10 +18,16 @@ import {
   getOption,
   getSubcommand,
 } from "../discord.js";
-import { isPublicChannel } from "./stats.js";
+import { channelIsPublic } from "./stats.js";
 
 const BACKFILL_MESSAGES = 500;
+// Older history is imported a bit at a time on the 5-minute runs, so a big
+// channel never blows a run's request limit: 200 messages is 2 Discord reads
+// plus at most 5 AI checks.
+const BACKFILL_STEP = 200;
+const BACKFILL_DONE = "done";
 const AI_BATCH = 40;
+const DB_BATCH = 100;
 
 export async function ensureQuoteTables(env) {
   await env.DB.prepare(
@@ -52,6 +58,10 @@ export async function ensureQuoteTables(env) {
   ).run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_quotes_guild ON quotes (guild_id, posted_at)").run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_quotes_speaker ON quotes (guild_id, speaker_id)").run();
+  // How far back the history import has got: the oldest message read so far,
+  // "done" once it reaches the start of the channel, NULL if it never ran.
+  await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN backfill_before TEXT").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN backfill_attempted_at INTEGER").run().catch(() => {});
 }
 
 const OPEN = `"“„«`;
@@ -204,13 +214,15 @@ export async function extractQuotes(env, messages) {
 }
 
 async function saveQuotes(env, guildId, channelId, found) {
+  if (!found.length) return;
+  const statements = [];
   for (const { message: m, quote } of found) {
-    await env.DB.prepare(
-      `INSERT OR IGNORE INTO quotes
-         (message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
+    statements.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO quotes
+           (message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
         m.id,
         guildId,
         channelId,
@@ -220,17 +232,20 @@ async function saveQuotes(env, guildId, channelId, found) {
         m.author?.id ?? null,
         authorName(m),
         new Date(m.timestamp).getTime(),
-      )
-      .run();
+      ),
+    );
     // Re-imports (/quotes setup) repair quotes saved before mentions were named.
     if (quote.speakerId || /<@!?\d+>/.test(m.content)) {
-      await env.DB.prepare(
-        `UPDATE quotes SET text = ?, speaker = ?, speaker_id = ?
-         WHERE message_id = ? AND (speaker IS NULL OR speaker LIKE '<@%' OR text LIKE '%<@%')`,
-      )
-        .bind(quote.text.slice(0, 1000), quote.speaker, quote.speakerId, m.id)
-        .run();
+      statements.push(
+        env.DB.prepare(
+          `UPDATE quotes SET text = ?, speaker = ?, speaker_id = ?
+           WHERE message_id = ? AND (speaker IS NULL OR speaker LIKE '<@%' OR text LIKE '%<@%')`,
+        ).bind(quote.text.slice(0, 1000), quote.speaker, quote.speakerId, m.id),
+      );
     }
+  }
+  for (let i = 0; i < statements.length; i += DB_BATCH) {
+    await env.DB.batch(statements.slice(i, i + DB_BATCH));
   }
 }
 
@@ -239,6 +254,10 @@ const oldestId = (messages) => messages.reduce((min, m) => (BigInt(m.id) < BigIn
 
 /** Read a quotes channel's newest messages and save new quotes. */
 export async function syncQuoteBook(env, book) {
+  if (!(await channelIsPublic(env, book.guild_id, book.channel_id))) {
+    console.warn(`Quote Book channel ${book.channel_id} in ${book.guild_id} is no longer public; skipping sync`);
+    return { added: 0 };
+  }
   const recent = await discordApi(env, `/channels/${book.channel_id}/messages?limit=100`);
   if (!recent.length) return { added: 0 };
 
@@ -265,7 +284,58 @@ export async function syncQuoteBook(env, book) {
   return { added: found.length };
 }
 
-/** Runs from the 5-minute cron: sync up to `limit` quote books. */
+const setBackfill = (env, guildId, value) =>
+  env.DB.prepare("UPDATE quote_books SET backfill_before = ? WHERE guild_id = ?").bind(value, guildId).run();
+
+/**
+ * Import the next older slice of a quotes channel's history, so the Quote Book
+ * eventually covers everything ever posted there, not just the last 500
+ * messages read at setup. Books set up before this existed start from their
+ * oldest saved quote. Returns how many quotes it saved.
+ */
+export async function backfillQuoteBook(env, book) {
+  if (book.backfill_before === BACKFILL_DONE) return 0;
+  if (!(await channelIsPublic(env, book.guild_id, book.channel_id))) {
+    console.warn(`Quote Book channel ${book.channel_id} in ${book.guild_id} is no longer public; skipping history import`);
+    return 0;
+  }
+  let before = book.backfill_before;
+  if (!before) {
+    const oldest = await env.DB.prepare("SELECT message_id FROM quotes WHERE guild_id = ? AND channel_id = ? ORDER BY posted_at LIMIT 1")
+      .bind(book.guild_id, book.channel_id)
+      .first();
+    before = oldest?.message_id ?? null;
+  }
+  const initialBefore = before;
+
+  const messages = [];
+  while (messages.length < BACKFILL_STEP) {
+    const limit = Math.min(100, BACKFILL_STEP - messages.length);
+    const page = await discordApi(env, `/channels/${book.channel_id}/messages?limit=${limit}${before ? `&before=${before}` : ""}`);
+    messages.push(...page);
+    if (page.length < limit) break;
+    before = oldestId(page);
+  }
+  if (!messages.length) {
+    await setBackfill(env, book.guild_id, BACKFILL_DONE);
+    return 0;
+  }
+
+  const { found, failed } = await extractQuotes(env, messages);
+  // Lock in the starting cursor before saving anything so a partial/failed first
+  // slice doesn't shift the next retry past newer messages that failed AI check.
+  if (!book.backfill_before && (found.length || failed.length)) {
+    await setBackfill(env, book.guild_id, initialBefore ?? String(BigInt(newestId(messages)) + 1n));
+  }
+  await saveQuotes(env, book.guild_id, book.channel_id, found);
+  // If the AI couldn't check some, leave the cursor so the next run redoes this slice (saving is idempotent).
+  if (failed.length) return found.length;
+  await fixMentionSpeakers(env, book.guild_id).catch((err) => console.warn(`Couldn't name mentioned speakers in ${book.guild_id}:`, err.message));
+  await setBackfill(env, book.guild_id, messages.length < BACKFILL_STEP ? BACKFILL_DONE : oldestId(messages));
+  return found.length;
+}
+
+/** Runs from the 5-minute cron: sync up to `limit` quote books, then import older history for one. */
 export async function syncDueQuoteBooks(env, { limit = 2 } = {}) {
   if (!env.DB) return 0;
   await ensureQuoteTables(env);
@@ -279,6 +349,19 @@ export async function syncDueQuoteBooks(env, { limit = 2 } = {}) {
         console.warn(`Quote Book channel ${book.channel_id} is gone or unreadable; leaving it for an admin to fix`);
       }
     }
+  }
+  const behind = await env.DB.prepare(
+    `SELECT * FROM quote_books
+     WHERE backfill_before IS NULL OR backfill_before <> ?
+     ORDER BY COALESCE(backfill_attempted_at, 0) ASC, guild_id ASC
+     LIMIT 1`,
+  )
+    .bind(BACKFILL_DONE)
+    .first();
+  if (behind) {
+    const attemptedAt = Math.max(Date.now(), (behind.backfill_attempted_at ?? 0) + 1);
+    await env.DB.prepare("UPDATE quote_books SET backfill_attempted_at = ? WHERE guild_id = ?").bind(attemptedAt, behind.guild_id).run();
+    await backfillQuoteBook(env, behind).catch((err) => console.error(`Quote Book history import for ${behind.guild_id} failed:`, err));
   }
   return results.length;
 }
@@ -311,17 +394,17 @@ export async function quotes(interaction, env) {
   if (action === "setup") {
     const channelId = getOption(interaction, "channel") ?? interaction.channel_id;
     // Everyone in the server can open the website, so the channel must be one everyone can see.
-    const [guild, channel] = await Promise.all([
+    const [guild, isPublic] = await Promise.all([
       discordApi(env, `/guilds/${guildId}`),
-      discordApi(env, `/channels/${channelId}`),
+      channelIsPublic(env, guildId, channelId),
     ]);
-    if (!isPublicChannel(guild, channel)) {
+    if (!isPublic) {
       throw new UserFacingError("🔒 The Quote Book needs a channel everyone in the server can see, since all members can open its website.");
     }
     await env.DB.prepare(
       `INSERT INTO quote_books (guild_id, guild_name, channel_id, last_message_id, created_by) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(guild_id) DO UPDATE SET guild_name = excluded.guild_name, channel_id = excluded.channel_id,
-         last_message_id = excluded.last_message_id`,
+         last_message_id = excluded.last_message_id, backfill_attempted_at = NULL`,
     )
       .bind(guildId, guild.name ?? null, channelId, null, interaction.member?.user?.id ?? null)
       .run();
@@ -332,10 +415,15 @@ export async function quotes(interaction, env) {
     await saveQuotes(env, guildId, channelId, found);
     await fixMentionSpeakers(env, guildId);
     await env.DB.prepare("UPDATE quote_books SET last_message_id = ? WHERE guild_id = ?").bind(history.length ? newestId(history) : null, guildId).run();
+    // A channel with more than that keeps importing older messages in the background.
+    const more = history.length >= BACKFILL_MESSAGES;
+    await setBackfill(env, guildId, more ? oldestId(history) : BACKFILL_DONE);
 
     await reply(
       `📖 The Quote Book is on for <#${channelId}>. I saved **${found.length}** quote${found.length === 1 ? "" : "s"} from the last ${history.length} messages ` +
-        `and will keep adding new ones every few minutes.\nBrowse them: ${siteUrl(env, guildId)}`,
+        `and will keep adding new ones every few minutes.` +
+        (more ? " Older quotes are importing in the background and will show up over the next few hours." : "") +
+        `\nBrowse them: ${siteUrl(env, guildId)}`,
     );
     return;
   }

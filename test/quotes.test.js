@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { detectQuote, extractQuotes, formatQuote, quotes, syncQuoteBook } from "../src/commands/quotes.js";
+import { backfillQuoteBook, detectQuote, extractQuotes, formatQuote, quotes, syncDueQuoteBooks, syncQuoteBook } from "../src/commands/quotes.js";
 import { finishLogin, safeNext, startLogin } from "../src/web/auth.js";
 import { dailyIndex, escapeHtml, handleWeb, highlight, renderQuoteBook } from "../src/web/quotes-site.js";
 
@@ -34,52 +34,64 @@ function fakeDb() {
   const quotesT = new Map();
   const sessions = new Map();
   const checks = new Map();
+  let queries = 0;
+  let batches = 0;
+  const exec = (sql, args) => {
+    if (sql.startsWith("CREATE") || sql.startsWith("ALTER") || sql.startsWith("DELETE FROM web_sessions WHERE expires_at") || sql.includes("NOT IN")) return {};
+    if (sql.startsWith("INSERT INTO quote_books")) {
+      const [guild_id, guild_name, channel_id, last_message_id] = args;
+      books.set(guild_id, { guild_id, guild_name, channel_id, last_message_id, backfill_attempted_at: null });
+    } else if (sql.startsWith("UPDATE quote_books SET last_message_id")) {
+      books.get(args[1]).last_message_id = args[0];
+    } else if (sql.startsWith("UPDATE quote_books SET backfill_before")) {
+      books.get(args[1]).backfill_before = args[0];
+    } else if (sql.startsWith("UPDATE quote_books SET backfill_attempted_at")) {
+      books.get(args[1]).backfill_attempted_at = args[0];
+    } else if (sql.startsWith("INSERT OR IGNORE INTO quotes")) {
+      const [message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at, stars, reactions, pinned] = args;
+      if (!quotesT.has(message_id)) {
+        quotesT.set(message_id, { message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at, stars, reactions, pinned });
+      }
+    } else if (sql.startsWith("UPDATE quotes SET text")) {
+      const q = quotesT.get(args[3]);
+      if (q && (q.speaker == null || q.speaker.startsWith("<@") || /<@/.test(q.text))) Object.assign(q, { text: args[0], speaker: args[1], speaker_id: args[2] });
+    } else if (sql.startsWith("UPDATE quotes SET speaker")) {
+      const rows = [...quotesT.values()].filter((q) => q.guild_id === args[0]);
+      const raw = (r) => r.speaker_id && [`<@${r.speaker_id}>`, `<@!${r.speaker_id}>`].includes(r.speaker);
+      const name = (q) => rows.find((r) => r.speaker_id === q.speaker_id && r.speaker && !raw(r))?.speaker;
+      for (const q of rows.filter((r) => r.speaker_id && (r.speaker == null || raw(r)))) {
+        if (sql.startsWith("UPDATE quotes SET speaker = NULL")) q.speaker = raw(q) ? null : q.speaker;
+        else if (name(q)) q.speaker = name(q);
+      }
+    } else if (sql.startsWith("UPDATE quotes SET stars")) {
+      Object.assign(quotesT.get(args[3]), { stars: args[0], reactions: args[1], pinned: args[2] });
+    } else if (sql.startsWith("INSERT INTO web_sessions")) {
+      const [token, user_id, username, guild_ids, expires_at] = args;
+      sessions.set(token, { token, user_id, username, guild_ids, expires_at });
+    } else if (sql.startsWith("UPDATE web_sessions SET guild_ids")) {
+      const session = sessions.get(args[0]);
+      session.guild_ids = JSON.stringify(JSON.parse(session.guild_ids).filter((id) => id !== args[1]));
+    } else if (sql.startsWith("INSERT OR REPLACE INTO web_session_checks")) {
+      checks.set(`${args[0]}/${args[1]}`, { verified_at: args[2], failed_at: null });
+    } else if (sql.startsWith("INSERT INTO web_session_checks")) {
+      const key = `${args[0]}/${args[1]}`;
+      checks.set(key, { verified_at: 0, ...checks.get(key), failed_at: args[2] });
+    } else if (sql.startsWith("DELETE FROM web_session_checks WHERE token = ? AND")) {
+      checks.delete(`${args[0]}/${args[1]}`);
+    } else if (sql.startsWith("DELETE FROM web_session_checks WHERE token = ?")) {
+      for (const key of checks.keys()) if (key.startsWith(`${args[0]}/`)) checks.delete(key);
+    } else if (sql.startsWith("DELETE FROM web_sessions WHERE token")) sessions.delete(args[0]);
+    else if (sql.startsWith("DELETE FROM quote_books")) books.delete(args[0]);
+    return { meta: { changes: 1 } };
+  };
   const stmt = (sql, args = []) => ({
+    _run: () => exec(sql, args),
     async run() {
-      if (sql.startsWith("CREATE") || sql.startsWith("DELETE FROM web_sessions WHERE expires_at") || sql.includes("NOT IN")) return {};
-      if (sql.startsWith("INSERT INTO quote_books")) {
-        const [guild_id, guild_name, channel_id, last_message_id] = args;
-        books.set(guild_id, { guild_id, guild_name, channel_id, last_message_id });
-      } else if (sql.startsWith("UPDATE quote_books SET last_message_id")) {
-        books.get(args[1]).last_message_id = args[0];
-      } else if (sql.startsWith("INSERT OR IGNORE INTO quotes")) {
-        const [message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at, stars, reactions, pinned] = args;
-        if (!quotesT.has(message_id)) {
-          quotesT.set(message_id, { message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at, stars, reactions, pinned });
-        }
-      } else if (sql.startsWith("UPDATE quotes SET text")) {
-        const q = quotesT.get(args[3]);
-        if (q && (q.speaker == null || q.speaker.startsWith("<@") || /<@/.test(q.text))) Object.assign(q, { text: args[0], speaker: args[1], speaker_id: args[2] });
-      } else if (sql.startsWith("UPDATE quotes SET speaker")) {
-        const rows = [...quotesT.values()].filter((q) => q.guild_id === args[0]);
-        const raw = (r) => r.speaker_id && [`<@${r.speaker_id}>`, `<@!${r.speaker_id}>`].includes(r.speaker);
-        const name = (q) => rows.find((r) => r.speaker_id === q.speaker_id && r.speaker && !raw(r))?.speaker;
-        for (const q of rows.filter((r) => r.speaker_id && (r.speaker == null || raw(r)))) {
-          if (sql.startsWith("UPDATE quotes SET speaker = NULL")) q.speaker = raw(q) ? null : q.speaker;
-          else if (name(q)) q.speaker = name(q);
-        }
-      } else if (sql.startsWith("UPDATE quotes SET stars")) {
-        Object.assign(quotesT.get(args[3]), { stars: args[0], reactions: args[1], pinned: args[2] });
-      } else if (sql.startsWith("INSERT INTO web_sessions")) {
-        const [token, user_id, username, guild_ids, expires_at] = args;
-        sessions.set(token, { token, user_id, username, guild_ids, expires_at });
-      } else if (sql.startsWith("UPDATE web_sessions SET guild_ids")) {
-        const session = sessions.get(args[0]);
-        session.guild_ids = JSON.stringify(JSON.parse(session.guild_ids).filter((id) => id !== args[1]));
-      } else if (sql.startsWith("INSERT OR REPLACE INTO web_session_checks")) {
-        checks.set(`${args[0]}/${args[1]}`, { verified_at: args[2], failed_at: null });
-      } else if (sql.startsWith("INSERT INTO web_session_checks")) {
-        const key = `${args[0]}/${args[1]}`;
-        checks.set(key, { verified_at: 0, ...checks.get(key), failed_at: args[2] });
-      } else if (sql.startsWith("DELETE FROM web_session_checks WHERE token = ? AND")) {
-        checks.delete(`${args[0]}/${args[1]}`);
-      } else if (sql.startsWith("DELETE FROM web_session_checks WHERE token = ?")) {
-        for (const key of checks.keys()) if (key.startsWith(`${args[0]}/`)) checks.delete(key);
-      } else if (sql.startsWith("DELETE FROM web_sessions WHERE token")) sessions.delete(args[0]);
-      else if (sql.startsWith("DELETE FROM quote_books")) books.delete(args[0]);
-      return { meta: { changes: 1 } };
+      queries++;
+      return exec(sql, args);
     },
     async all() {
+      queries++;
       if (sql.startsWith("SELECT message_id, stars")) return { results: args.map((id) => quotesT.get(id)).filter(Boolean) };
       if (sql.includes("FROM quote_books")) return { results: [...books.values()] };
       if (sql.includes("COUNT(*) AS n FROM quotes") && !sql.includes("GROUP BY")) return { results: [{ n: [...quotesT.values()].filter((q) => q.guild_id === args[0]).length }] };
@@ -87,15 +99,46 @@ function fakeDb() {
       return { results: [...quotesT.values()].filter((q) => q.guild_id === args[0]) };
     },
     async first() {
+      queries++;
       if (sql.includes("FROM web_session_checks")) return checks.get(`${args[0]}/${args[1]}`) ?? null;
       if (sql.includes("FROM web_sessions")) return sessions.get(args[0]) ?? null;
+      if (sql.includes("FROM quote_books") && sql.includes("backfill_before")) {
+        return (
+          [...books.values()]
+            .filter((b) => b.backfill_before !== args[0])
+            .sort((a, b) => (a.backfill_attempted_at ?? 0) - (b.backfill_attempted_at ?? 0) || a.guild_id.localeCompare(b.guild_id))[0] ?? null
+        );
+      }
       if (sql.includes("FROM quote_books")) return books.get(args[0]) ?? null;
+      if (sql.includes("ORDER BY posted_at LIMIT 1")) {
+        const rows = [...quotesT.values()].filter((q) => q.guild_id === args[0] && q.channel_id === args[1]);
+        return rows.sort((a, b) => a.posted_at - b.posted_at)[0] ?? null;
+      }
       const rows = [...quotesT.values()].filter((q) => q.guild_id === args[0]);
       return rows[0] ?? null;
     },
   });
-  return { books, quotes: quotesT, sessions, checks, prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }) };
+  return {
+    books,
+    quotes: quotesT,
+    sessions,
+    checks,
+    get queries() { return queries; },
+    get batches() { return batches; },
+    resetStats() { queries = 0; batches = 0; },
+    prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }),
+    async batch(stmts) {
+      queries++;
+      batches++;
+      return stmts.map((s) => s._run());
+    },
+  };
 }
+
+const publicChannel = (guildId = "g", channelId = "q") => [
+  [`/guilds/${guildId}`, () => ({ id: guildId, name: "Server", roles: [{ id: guildId, permissions: READ }] })],
+  [`/channels/${channelId}`, () => ({ id: channelId, permission_overwrites: [] })],
+];
 
 const msg = (id, content, extra = {}) => ({
   id,
@@ -161,6 +204,7 @@ test("sync saves new quotes and never pins anything", async () => {
       msg("11", "just chatting", {}),
       msg("9", '"old one" - Jo'),
     ]],
+    ...publicChannel(),
     ["anthropic", () => ({ content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [] } }] })],
   ]);
   const out = await syncQuoteBook({ DB: db }, db.books.get("g"));
@@ -180,6 +224,7 @@ test("sync saves a mentioned speaker by name, so /quotes random from: finds them
         mentions: [{ id: "123456789012345678", username: "ashar", global_name: "Ashar", member: { nick: "Ash" } }],
       }),
     ]],
+    ...publicChannel(),
   ]);
   await syncQuoteBook({ DB: db }, db.books.get("g"));
   const saved = db.quotes.get("11");
@@ -202,6 +247,7 @@ test("sync retries messages the AI couldn't check once it works again", async ()
       msg("12", "Jo said she only eats beige food"),
       msg("11", "just chatting"),
     ]],
+    ...publicChannel(),
     ["anthropic", (_u, init) => {
       if (aiDown) return new Response("overloaded", { status: 500 });
       aiPrompt = JSON.parse(init.body).messages[0].content;
@@ -226,7 +272,7 @@ test("sync retries messages the AI couldn't check once it works again", async ()
 test("sync hands the messages back if saving fails", async () => {
   const db = fakeDb();
   db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "10" });
-  mock([["/channels/q/messages?limit=100", () => [msg("12", '"brand new" - Sunny')]]]);
+  mock([["/channels/q/messages?limit=100", () => [msg("12", '"brand new" - Sunny')]], ...publicChannel()]);
   const prepare = db.prepare;
   db.prepare = (sql) => (sql.startsWith("INSERT OR IGNORE INTO quotes") ? assert.fail("D1 is down") : prepare(sql));
   await assert.rejects(syncQuoteBook({ DB: db }, db.books.get("g")), /D1 is down/);
@@ -255,6 +301,19 @@ test("/quotes setup needs a public channel and imports history", async () => {
     quotes({ ...setup("q"), member: { user: { id: "x" }, permissions: READ } }, { DB: db }),
     /Only people who can manage channels/,
   );
+
+  // Private threads and threads under private parents are also rejected when channel is omitted.
+  mock([
+    ["/guilds/g", () => ({ id: "g", name: "MIT friends", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/priv-thread/messages", () => assert.fail("never reads a private thread")],
+    ["/channels/priv-thread", () => ({ id: "priv-thread", type: 12, parent_id: "q" })],
+    ["/channels/staff-thread/messages", () => assert.fail("never reads a thread under a private channel")],
+    ["/channels/staff-thread", () => ({ id: "staff-thread", type: 11, parent_id: "staff" })],
+    ["/channels/staff", () => ({ id: "staff", permission_overwrites: [{ id: "g", type: 0, allow: "0", deny: String(1n << 10n) }] })],
+  ]);
+  const setupHere = (channel_id) => ({ ...base, channel_id, data: { name: "quotes", options: [{ type: 1, name: "setup", options: [] }] } });
+  await assert.rejects(quotes(setupHere("priv-thread"), { DB: db }), /needs a channel everyone in the server can see/);
+  await assert.rejects(quotes(setupHere("staff-thread"), { DB: db }), /needs a channel everyone in the server can see/);
 });
 
 test("formats a quote for Discord with a link and no pings", () => {
@@ -379,7 +438,7 @@ test("sync names old <@id> speakers from the person's other quotes, and keeps th
   db.quotes.set("6", row("6", { speaker: "<@42>", speaker_id: "42" }));
   db.quotes.set("7", row("7", { speaker: "<@!99>", speaker_id: "99" }));
   db.quotes.set("8", row("8", { speaker: "<@42> and Jo", speaker_id: null }));
-  mock([["/channels/q/messages?limit=100", () => [msg("9", "just chatting")]]]);
+  mock([["/channels/q/messages?limit=100", () => [msg("9", "just chatting")]], ...publicChannel()]);
   await syncQuoteBook({ DB: db }, db.books.get("g"));
   assert.equal(db.quotes.get("6").speaker, "Ashar", "takes the name the same person has on another quote");
   assert.equal(db.quotes.get("7").speaker, null, "Unknown while there's no name to use");
@@ -388,7 +447,7 @@ test("sync names old <@id> speakers from the person's other quotes, and keeps th
 
   // Once user 99 is named on a new quote, the old one gets the name too.
   db.books.get("g").last_message_id = "10";
-  mock([["/channels/q/messages?limit=100", () => [msg("11", '"hello" - <@99>', { mentions: [{ id: "99", username: "sunny" }] })]]]);
+  mock([["/channels/q/messages?limit=100", () => [msg("11", '"hello" - <@99>', { mentions: [{ id: "99", username: "sunny" }] })]], ...publicChannel()]);
   await syncQuoteBook({ DB: db }, db.books.get("g"));
   assert.equal(db.quotes.get("7").speaker, "sunny");
 });
@@ -397,7 +456,7 @@ test("re-importing a message replaces its speaker and speaker_id together", asyn
   const db = fakeDb();
   db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "10" });
   db.quotes.set("11", { message_id: "11", guild_id: "g", channel_id: "q", text: "hi", speaker: "<@42>", speaker_id: "42", posted_at: 1, stars: 0 });
-  mock([["/channels/q/messages?limit=100", () => [msg("11", '"hi" - <@7>', { mentions: [{ id: "7", username: "sunny" }] })]]]);
+  mock([["/channels/q/messages?limit=100", () => [msg("11", '"hi" - <@7>', { mentions: [{ id: "7", username: "sunny" }] })]], ...publicChannel()]);
   await syncQuoteBook({ DB: db }, db.books.get("g"));
   assert.deepEqual([db.quotes.get("11").speaker, db.quotes.get("11").speaker_id], ["sunny", "7"]);
 });
@@ -601,4 +660,233 @@ test("search matches %, _ and \\ literally, not as LIKE wildcards", { skip: !sql
   assert.deepEqual(await search("\\"), ["saved it to C:\\temp"]);
   assert.deepEqual(await search("bagels"), ["50% off bagels", "I ate 500 bagels"]);
   assert.match(await (await renderQuoteBook({ DB: d1 }, { guild_id: "1" }, {}, new URLSearchParams({ q: "50%" }))).text(), /<mark>50%<\/mark>/);
+});
+
+// --- importing the whole history ---
+
+/** A fake quotes channel of `n` messages (ids 1..n), served newest first like Discord, honoring limit/before. */
+function channelOf(n) {
+  const all = Array.from({ length: n }, (_, i) => msg(String(i + 1), `"quote ${i + 1}" - Sunny`)).reverse();
+  return (url) => {
+    const u = new URL(url);
+    const limit = Number(u.searchParams.get("limit"));
+    const before = u.searchParams.get("before");
+    return all.filter((m) => !before || BigInt(m.id) < BigInt(before)).slice(0, limit);
+  };
+}
+const noAi = ["anthropic", () => ({ content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [] } }] })];
+
+test("setup on a big channel imports the newest 500 and keeps going back in later runs until it reaches the start", async () => {
+  const db = fakeDb();
+  const base = { application_id: "app", token: "t", channel_id: "q", guild_id: "g", member: { user: { id: "me" }, permissions: MANAGE } };
+  const calls = mock([
+    ["/guilds/g", () => ({ id: "g", name: "MIT friends", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/q/messages", channelOf(1150)],
+    ["/channels/q", () => ({ id: "q", permission_overwrites: [] })],
+    noAi,
+  ]);
+  await quotes({ ...base, data: { name: "quotes", options: [{ type: 1, name: "setup", options: [] }] } }, { DB: db });
+  assert.equal(db.quotes.size, 500);
+  assert.equal(db.books.get("g").backfill_before, "651", "remembers the oldest message read");
+  const reply = calls.filter((c) => c.url.endsWith("/messages/@original")).at(-1);
+  assert.match(JSON.parse(reply.body).content, /Older quotes are importing in the background/);
+
+  for (let i = 0; i < 3; i++) await syncDueQuoteBooks({ DB: db });
+  assert.equal(db.quotes.size, 1100, "200 older messages per run");
+  await syncDueQuoteBooks({ DB: db });
+  assert.equal(db.quotes.size, 1150, "reached the very first message");
+  assert.ok(db.quotes.has("1"));
+  assert.equal(db.books.get("g").backfill_before, "done");
+
+  const reads = calls.length;
+  await syncDueQuoteBooks({ DB: db });
+  assert.ok(!calls.slice(reads).some((c) => c.url.includes("before=")), "stops once it's done");
+});
+
+test("a small channel is fully imported at setup", async () => {
+  const db = fakeDb();
+  const base = { application_id: "app", token: "t", channel_id: "q", guild_id: "g", member: { user: { id: "me" }, permissions: MANAGE } };
+  const calls = mock([
+    ["/guilds/g", () => ({ id: "g", name: "x", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/q/messages", channelOf(30)],
+    ["/channels/q", () => ({ id: "q", permission_overwrites: [] })],
+    noAi,
+  ]);
+  await quotes({ ...base, data: { name: "quotes", options: [{ type: 1, name: "setup", options: [] }] } }, { DB: db });
+  assert.equal(db.books.get("g").backfill_before, "done");
+  assert.doesNotMatch(JSON.parse(calls.filter((c) => c.url.endsWith("/messages/@original")).at(-1).body).content, /background/);
+});
+
+test("a Quote Book set up before this starts importing from its oldest saved quote", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "300" });
+  for (const id of ["250", "120", "200"]) {
+    db.quotes.set(id, { message_id: id, guild_id: "g", channel_id: "q", text: "x", posted_at: Number(id) });
+  }
+  const calls = mock([["/channels/q/messages", channelOf(300)], ...publicChannel(), noAi]);
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  const msgCall = calls.find((c) => c.url.includes("/channels/q/messages"));
+  assert.ok(msgCall.url.includes("before=120"), "picks up where the old 500-message import stopped");
+  assert.ok(db.quotes.has("1") && db.quotes.has("119"));
+  assert.equal(db.books.get("g").backfill_before, "done");
+});
+
+test("if the AI check fails, the history import redoes that slice next time", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", backfill_before: "500" });
+  const chatter = (url) => channelOf(499)(url).map((m) => ({ ...m, content: "just chatting" }));
+  mock([["/channels/q/messages", chatter], ...publicChannel(), ["anthropic", () => new Response("overloaded", { status: 529 })]]);
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.books.get("g").backfill_before, "500", "cursor didn't move");
+});
+
+test("backfill batches D1 writes so a quote-rich slice stays well under Cloudflare Free's 50-query limit", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", backfill_before: "500" });
+  const mentionChannel = (url) =>
+    channelOf(499)(url).map((m) => ({
+      ...m,
+      content: `"quote ${m.id}" - <@42>`,
+      mentions: [{ id: "42", username: "sunny" }],
+    }));
+  mock([["/channels/q/messages", mentionChannel], ...publicChannel(), noAi]);
+  db.resetStats();
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.quotes.size, 200);
+  assert.ok(db.batches >= 2 && db.batches <= 4, `expected 2-4 batches for 400 statements, got ${db.batches}`);
+  assert.ok(db.queries < 15, `expected well under 50 D1 queries, got ${db.queries}`);
+});
+
+test("a deleted channel returning 404 rotates and does not block other servers' history imports", async () => {
+  const db = fakeDb();
+  db.books.set("a", { guild_id: "a", channel_id: "gone", last_message_id: "100", backfill_before: "100" });
+  db.books.set("b", { guild_id: "b", channel_id: "ok", last_message_id: "300", backfill_before: "300" });
+  mock([
+    ["/channels/gone", () => new Response("Unknown Channel", { status: 404 })],
+    ["/guilds/a", () => ({ id: "a", name: "Gone", roles: [{ id: "a", permissions: READ }] })],
+    ["/channels/ok/messages", channelOf(299)],
+    ...publicChannel("b", "ok"),
+    noAi,
+  ]);
+  const realError = console.error;
+  const realWarn = console.warn;
+  console.error = () => {};
+  console.warn = () => {};
+  try {
+    // Run 1 tries "a" (404), Run 2 rotates to "b" (200 msgs), Run 3 tries "a" (404), Run 4 finishes "b".
+    for (let i = 0; i < 4; i++) await syncDueQuoteBooks({ DB: db }, { limit: 0 });
+  } finally {
+    console.error = realError;
+    console.warn = realWarn;
+  }
+  assert.equal(db.books.get("b").backfill_before, "done");
+  assert.equal(db.quotes.size, 299);
+});
+
+test("first backfill retry with NULL cursor does not skip failed AI messages newer than saved pattern matches", async () => {
+  // Case A: pre-existing book with an oldest saved quote (300), NULL backfill_before.
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "300" });
+  db.quotes.set("300", { message_id: "300", guild_id: "g", channel_id: "q", text: "existing", posted_at: 300 });
+  let aiDown = true;
+  const slice = [
+    msg("290", "Jo said she only eats beige food", { timestamp: new Date(290).toISOString() }),
+    msg("280", '"clean match" - Sunny', { timestamp: new Date(280).toISOString() }),
+  ];
+  mock([
+    ["/channels/q/messages", (url) => {
+      const before = new URL(url).searchParams.get("before");
+      return slice.filter((m) => !before || BigInt(m.id) < BigInt(before));
+    }],
+    ...publicChannel(),
+    ["anthropic", (_u, init) => {
+      if (aiDown) return new Response("overloaded", { status: 529 });
+      const lines = JSON.parse(init.body).messages[0].content.split("\n");
+      const index = lines.findIndex((l) => l.includes("beige food"));
+      return { content: [{ type: "tool_use", name: "save_quotes", input: { quotes: index >= 0 ? [{ index, text: "she only eats beige food", speaker: "Jo" }] : [] } }] };
+    }],
+  ]);
+
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.quotes.get("280")?.text, "clean match", "pattern match saved");
+  assert.ok(!db.quotes.has("290"), "AI quote not saved yet");
+  assert.equal(db.books.get("g").backfill_before, "300", "initial boundary locked before saving 280");
+
+  aiDown = false;
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.quotes.get("290")?.text, "she only eats beige food", "retry still covers 290");
+  assert.equal(db.books.get("g").backfill_before, "done");
+
+  // Case B: pre-existing book with NO saved quotes yet and NULL backfill_before.
+  const dbEmpty = fakeDb();
+  dbEmpty.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: null });
+  aiDown = true;
+  await backfillQuoteBook({ DB: dbEmpty }, dbEmpty.books.get("g"));
+  assert.equal(dbEmpty.quotes.get("280")?.text, "clean match");
+  assert.ok(!dbEmpty.quotes.has("290"));
+  assert.equal(dbEmpty.books.get("g").backfill_before, "291", "initial boundary locked above newest message");
+
+  aiDown = false;
+  await backfillQuoteBook({ DB: dbEmpty }, dbEmpty.books.get("g"));
+  assert.equal(dbEmpty.quotes.get("290")?.text, "she only eats beige food");
+  assert.equal(dbEmpty.books.get("g").backfill_before, "done");
+});
+
+test("sync and backfill skip a channel that has become private without reading its messages", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "priv", last_message_id: "100", backfill_before: "100" });
+  mock([
+    ["/guilds/g", () => ({ id: "g", name: "Server", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/priv/messages", () => assert.fail("must not read messages from a private channel")],
+    ["/channels/priv", () => ({ id: "priv", permission_overwrites: [{ id: "g", type: 0, allow: "0", deny: String(1n << 10n) }] })],
+  ]);
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    assert.deepEqual(await syncQuoteBook({ DB: db }, db.books.get("g")), { added: 0 });
+    assert.equal(await backfillQuoteBook({ DB: db }, db.books.get("g")), 0);
+  } finally {
+    console.warn = realWarn;
+  }
+  assert.equal(db.quotes.size, 0);
+  assert.equal(db.books.get("g").backfill_before, "100");
+});
+
+test("real SQLite executes the backfill rotation query and batched writes cleanly", { skip: !sqlite && "needs node:sqlite (Node 22.5+)" }, async () => {
+  const raw = new sqlite.DatabaseSync(":memory:");
+  const d1 = {
+    prepare(sql) {
+      const bind = (args) => ({
+        _sql: sql,
+        _args: args,
+        bind: (...a) => bind(a),
+        run: async () => ({ meta: { changes: raw.prepare(sql).run(...args).changes } }),
+        all: async () => ({ results: raw.prepare(sql).all(...args) }),
+        first: async () => raw.prepare(sql).get(...args) ?? null,
+      });
+      return bind([]);
+    },
+    async batch(stmts) {
+      return stmts.map((s) => ({ meta: { changes: raw.prepare(s._sql).run(...s._args).changes } }));
+    },
+  };
+  await syncDueQuoteBooks({ DB: d1 }, { limit: 0 });
+  raw.prepare("INSERT INTO quote_books (guild_id, channel_id, backfill_before) VALUES ('a', 'gone', '100'), ('b', 'ok', '10')").run();
+  mock([
+    ["/channels/gone", () => new Response("Unknown Channel", { status: 404 })],
+    ["/guilds/a", () => ({ id: "a", name: "A", roles: [{ id: "a", permissions: READ }] })],
+    ["/channels/ok/messages", channelOf(9)],
+    ...publicChannel("b", "ok"),
+    noAi,
+  ]);
+  const realError = console.error;
+  console.error = () => {};
+  try {
+    await syncDueQuoteBooks({ DB: d1 }, { limit: 0 });
+    await syncDueQuoteBooks({ DB: d1 }, { limit: 0 });
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(raw.prepare("SELECT backfill_before FROM quote_books WHERE guild_id = 'b'").get().backfill_before, "done");
+  assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM quotes WHERE guild_id = 'b'").get().n, 9);
 });
