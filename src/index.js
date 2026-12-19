@@ -40,7 +40,7 @@ import {
 } from "./discord.js";
 import { registerCommands, syncCommandsIfChanged } from "./register.js";
 import { AiTimeoutError, withAiDeadline } from "./claude.js";
-import { pruneAiUsage } from "./usage.js";
+import { guildAllowed, pruneAiUsage } from "./usage.js";
 
 export const HANDLERS = {
   ask,
@@ -138,12 +138,6 @@ export async function replyFlags(interaction, env) {
   } finally {
     clearTimeout(timer);
   }
-}
-
-/** Is the bot allowed to run commands here? Set ALLOWED_GUILD_IDS to limit it to your own servers. */
-export function guildAllowed(env, guildId) {
-  const allowed = String(env.ALLOWED_GUILD_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
-  return !allowed.length || allowed.includes(guildId);
 }
 
 const json = (data, status = 200) =>

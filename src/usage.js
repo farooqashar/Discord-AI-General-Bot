@@ -15,10 +15,15 @@ export class AiLimitError extends UserFacingError {
   name = "AiLimitError";
 }
 
-const ensured = new WeakSet();
+// One CREATE per database, even when many AI requests start at once.
+const ensured = new WeakMap();
 
-async function ensureTable(db) {
-  if (ensured.has(db)) return;
+function ensureTable(db) {
+  if (!ensured.has(db)) ensured.set(db, createTable(db));
+  return ensured.get(db);
+}
+
+async function createTable(db) {
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS ai_usage (
@@ -29,7 +34,6 @@ async function ensureTable(db) {
        )`,
     )
     .run();
-  ensured.add(db);
 }
 
 function limitOf(value, fallback) {
@@ -58,24 +62,42 @@ export function usageScopes(env) {
 
 /**
  * Count one AI request, or throw AiLimitError if any cap is already reached.
- * Each count only goes up while it is under its cap, in one statement, so
- * parallel requests can't overshoot, and a refused request doesn't use up
- * the wider caps.
+ * All counts go up together in one statement, and only while every one is
+ * under its cap, so parallel requests can't overshoot and a refused request
+ * uses up nothing.
  */
 export async function spendAiRequest(env) {
   // Every deployment has the D1 binding (wrangler.toml); only unit tests run without one.
   if (!env.DB) return;
   await ensureTable(env.DB);
   const day = today();
-  for (const { scope, limit, message } of usageScopes(env)) {
-    const { meta } = await env.DB.prepare(
-      `INSERT INTO ai_usage (day, scope, count) VALUES (?, ?, 1)
-       ON CONFLICT(day, scope) DO UPDATE SET count = count + 1 WHERE count < ?`,
-    )
-      .bind(day, scope, limit)
-      .run();
-    if (!meta?.changes) throw new AiLimitError(message);
-  }
+  const scopes = usageScopes(env);
+  const { meta } = await env.DB.prepare(
+    `WITH caps(scope, cap) AS (VALUES ${scopes.map(() => "(?, ?)").join(", ")})
+     INSERT INTO ai_usage (day, scope, count)
+     SELECT ?, scope, 1 FROM caps
+     WHERE NOT EXISTS (
+       SELECT 1 FROM ai_usage u JOIN caps c ON u.scope = c.scope WHERE u.day = ? AND u.count >= c.cap
+     )
+     ON CONFLICT(day, scope) DO UPDATE SET count = count + 1`,
+  )
+    .bind(...scopes.flatMap(({ scope, limit }) => [scope, limit]), day, day)
+    .run();
+  if (meta?.changes) return;
+  const { results } = await env.DB.prepare(
+    `SELECT scope, count FROM ai_usage WHERE day = ? AND scope IN (${scopes.map(() => "?").join(", ")})`,
+  )
+    .bind(day, ...scopes.map(({ scope }) => scope))
+    .all();
+  const counts = new Map(results.map((r) => [r.scope, r.count]));
+  const full = scopes.find(({ scope, limit }) => (counts.get(scope) ?? 0) >= limit) ?? scopes[scopes.length - 1];
+  throw new AiLimitError(full.message);
+}
+
+/** Is the bot allowed to work here? Set ALLOWED_GUILD_IDS to limit it to your own servers. */
+export function guildAllowed(env, guildId) {
+  const allowed = String(env.ALLOWED_GUILD_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+  return !allowed.length || allowed.includes(guildId);
 }
 
 /** Drop counts older than a week. Runs from the 5-minute cron. */

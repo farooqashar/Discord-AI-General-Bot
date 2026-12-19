@@ -3,8 +3,8 @@ import { afterEach, test } from "node:test";
 import { callClaude } from "../src/claude.js";
 import { autoPin } from "../src/commands/auto-pin.js";
 import { digest } from "../src/commands/digest.js";
-import worker, { guildAllowed } from "../src/index.js";
-import { pruneAiUsage } from "../src/usage.js";
+import worker from "../src/index.js";
+import { guildAllowed, pruneAiUsage } from "../src/usage.js";
 import { sqliteD1 } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
@@ -83,7 +83,7 @@ test("/research past the per-user limit gets a friendly refusal and never reache
   assert.equal(anthropicCalls(calls), 3, "other people still get answers");
 });
 
-test("the per-server cap covers everyone in that server, and refused requests don't use it up", async () => {
+test("the per-server cap covers everyone in that server, and refused requests use up nothing", async () => {
   const calls = mock();
   const db = sqliteD1();
   const env = { DB: db, AI_DAILY_LIMIT_PER_USER: "1", AI_DAILY_LIMIT_PER_SERVER: "2" };
@@ -101,7 +101,20 @@ test("the per-server cap covers everyone in that server, and refused requests do
   assert.equal(anthropicCalls(calls), 3);
   assert.equal(lastEdit(calls, "tok-c").content, "⚠️ This server has reached today's limit of 2 AI requests. It resets at midnight UTC.");
   const counts = Object.fromEntries(db.sqlite.prepare("SELECT scope, count FROM ai_usage").all().map((r) => [r.scope, r.count]));
-  assert.deepEqual(counts, { "user:a": 1, "guild:g": 2, "user:b": 1, "user:c": 1, "user:d": 1, "guild:other": 1, total: 3 });
+  assert.deepEqual(counts, { "user:a": 1, "guild:g": 2, "user:b": 1, "user:d": 1, "guild:other": 1, total: 3 });
+});
+
+test("parallel AI requests share one table check and one write each", async () => {
+  mock();
+  const db = sqliteD1();
+  const prepare = db.prepare;
+  const sql = [];
+  db.prepare = (s) => (sql.push(s), prepare(s));
+  const env = { DB: db, ANTHROPIC_API_KEY: "k", aiUsage: { userId: "u", guildId: "g" } };
+  const body = { max_tokens: 10, messages: [{ role: "user", content: "hi" }] };
+  await Promise.all(Array.from({ length: 13 }, () => callClaude(env, body)));
+  assert.equal(sql.filter((s) => s.includes("CREATE TABLE")).length, 1);
+  assert.equal(sql.length, 14);
 });
 
 test("scheduled AI calls count toward the daily total", async () => {

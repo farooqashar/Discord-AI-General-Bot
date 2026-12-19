@@ -17,6 +17,7 @@ import {
   splitMessage,
 } from "../discord.js";
 import { formatContext } from "./ask.js";
+import { guildAllowed } from "../usage.js";
 
 
 // Keeps a burst of mentions from running up the bill or spamming the channel.
@@ -132,6 +133,8 @@ export async function pollMentions(env) {
   const { results: channels } = await env.DB.prepare("SELECT channel_id, guild_id, last_seen_id FROM watched_channels").all();
 
   for (const { channel_id: channelId, guild_id: guildId, last_seen_id: lastSeen } of channels) {
+    // A server left out of ALLOWED_GUILD_IDS gets no answers, even if it turned listening on earlier.
+    if (!guildAllowed(env, guildId)) continue;
     try {
       const fresh = await discordApi(env, `/channels/${channelId}/messages?limit=50&after=${lastSeen || "0"}`);
       if (!fresh.length) continue;

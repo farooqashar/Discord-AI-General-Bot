@@ -102,6 +102,16 @@ test("answers new mentions as a reply, with recent chat as context, and claims t
   assert.deepEqual(sent[0].body.allowed_mentions, { parse: [], replied_user: true });
 });
 
+test("ignores mentions in servers left out of ALLOWED_GUILD_IDS", async () => {
+  const db = fakeDb([{ channel_id: "c1", guild_id: "mallory", last_seen_id: "100" }]);
+  const calls = mock([
+    ["anthropic", () => assert.fail("no AI call")],
+    ["after=100", () => [msg("101", `<@${BOT}> hi`, { mentions: [{ id: BOT }] })]],
+  ]);
+  await pollMentions({ DB: db, DISCORD_APP_ID: BOT, ALLOWED_GUILD_IDS: "mine" });
+  assert.equal(calls.length, 0);
+});
+
 test("does nothing when there are no new messages or no mentions", async () => {
   const db = fakeDb([{ channel_id: "c1", last_seen_id: "100" }]);
   const calls = mock([
