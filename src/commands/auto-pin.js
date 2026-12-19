@@ -155,7 +155,8 @@ export async function autoPin(interaction, env) {
       `INSERT INTO auto_pins (channel_id, guild_id, rule, hour, minute, report_channel_id, last_sent, created_by, max_pins)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(channel_id) DO UPDATE SET rule = excluded.rule, hour = excluded.hour, minute = excluded.minute,
-         report_channel_id = excluded.report_channel_id, last_sent = excluded.last_sent, max_pins = excluded.max_pins`,
+         report_channel_id = excluded.report_channel_id, last_sent = excluded.last_sent, max_pins = excluded.max_pins,
+         pending_pins = NULL`,
     )
       .bind(channelId, interaction.guild_id, rule, time.hour, time.minute, reportChannelId, lastSent, interaction.member?.user?.id ?? null, maxPins)
       .run();
@@ -260,14 +261,37 @@ async function pinNextBatch(env, p, pending) {
 }
 
 /**
- * Each run does one auto-pin batch: first a channel with pins left over from
- * an earlier run, otherwise the next one that's due. A batch of 20 pins uses
+ * Each run does one auto-pin batch: first the next channel that's due (so
+ * late-night schedules aren't pushed past their grace window), otherwise a
+ * channel with pins left over from an earlier run. A batch of 20 pins uses
  * about 25 of the run's 50 requests. Others go out on the next 5-minute runs.
  */
 export async function runDueAutoPins(env, { limit = 1, now = localNow(env.TIMEZONE || "America/New_York") } = {}) {
-  if (!env.DB) return 0;
+  if (!env.DB || limit <= 0) return 0;
   await ensureTable(env);
   const { results } = await env.DB.prepare("SELECT * FROM auto_pins").all();
+
+  const due = dueInOrder(
+    results.filter((r) => !readPending(r)),
+    now,
+    (r) => ({ frequency: "daily", ...r }),
+  ).slice(0, limit);
+  if (due.length) {
+    for (const { row: p, date } of due) {
+      // Claim it first so an overlapping run can't pin twice.
+      await env.DB.prepare("UPDATE auto_pins SET last_sent = ? WHERE channel_id = ?").bind(date, p.channel_id).run();
+      try {
+        const matches = await findMatches(env, p.channel_id, p.rule, p.max_pins);
+        if (!matches.length) continue;
+        await pinNextBatch(env, p, { ids: matches.map((m) => m.id), pinned: [], tries: 0 });
+      } catch (err) {
+        console.error(`Auto-pin for ${p.channel_id} failed:`, err);
+        if (err instanceof UserFacingError || err.status === 404) await savePending(env, p.channel_id, null);
+        if (err.status === 404) await env.DB.prepare("DELETE FROM auto_pins WHERE channel_id = ?").bind(p.channel_id).run();
+      }
+    }
+    return due.length;
+  }
 
   const leftover = results.find((r) => readPending(r));
   if (leftover) {
@@ -282,19 +306,5 @@ export async function runDueAutoPins(env, { limit = 1, now = localNow(env.TIMEZO
     return 1;
   }
 
-  const due = dueInOrder(results, now, (r) => ({ frequency: "daily", ...r })).slice(0, limit);
-  for (const { row: p, date } of due) {
-    // Claim it first so an overlapping run can't pin twice.
-    await env.DB.prepare("UPDATE auto_pins SET last_sent = ? WHERE channel_id = ?").bind(date, p.channel_id).run();
-    try {
-      const matches = await findMatches(env, p.channel_id, p.rule, p.max_pins);
-      if (!matches.length) continue;
-      await pinNextBatch(env, p, { ids: matches.map((m) => m.id), pinned: [], tries: 0 });
-    } catch (err) {
-      console.error(`Auto-pin for ${p.channel_id} failed:`, err);
-      if (err instanceof UserFacingError || err.status === 404) await savePending(env, p.channel_id, null);
-      if (err.status === 404) await env.DB.prepare("DELETE FROM auto_pins WHERE channel_id = ?").bind(p.channel_id).run();
-    }
-  }
-  return due.length;
+  return 0;
 }

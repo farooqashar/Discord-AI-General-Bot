@@ -16,7 +16,20 @@ function fakeDb() {
   const cols = ["channel_id", "guild_id", "rule", "hour", "minute", "report_channel_id", "last_sent", "created_by", "max_pins"];
   const stmt = (sql, args = []) => ({
     run: async () => {
-      if (sql.startsWith("INSERT")) table.set(args[0], Object.fromEntries(cols.map((c, i) => [c, args[i] ?? null])));
+      if (sql.startsWith("INSERT")) {
+        const prev = table.get(args[0]);
+        const next = Object.fromEntries(cols.map((c, i) => [c, args[i] ?? null]));
+        if (prev && /ON CONFLICT/i.test(sql)) {
+          const updateClause = sql.split(/DO UPDATE SET/i)[1] ?? "";
+          table.set(args[0], {
+            ...prev,
+            ...next,
+            ...(/pending_pins\s*=\s*NULL/i.test(updateClause) ? { pending_pins: null } : {}),
+          });
+        } else {
+          table.set(args[0], next);
+        }
+      }
       if (sql.startsWith("UPDATE")) table.get(args[1])[sql.includes("pending_pins") ? "pending_pins" : "last_sent"] = args[0];
       if (sql.startsWith("DELETE")) return { meta: { changes: table.delete(args[0]) ? 1 : 0 } };
       return { meta: { changes: 1 } };
@@ -312,4 +325,78 @@ test("the preview shows the first few picks and counts the rest", async () => {
   assert.match(text, /I'd pin 30/);
   assert.match(text, /…and 22 more\.$/);
   assert.ok(text.length <= 2000);
+});
+
+test("changing settings with /auto-pin setup clears queued pins from the old rule", async () => {
+  const db = fakeDb();
+  db.table.set("general", {
+    channel_id: "general", guild_id: "g", rule: "restaurant recs", hour: 23, minute: 0, report_channel_id: "bot", last_sent: null, max_pins: 50,
+  });
+  const firstCalls = mock([
+    ai(Array.from({ length: 45 }, (_, i) => i)),
+    ["/channels/general/messages/pins/", () => new Response(null, { status: 204 })],
+    ["/channels/general/messages", () => lots(45)],
+  ]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(firstCalls.filter((c) => c.method === "PUT").length, PINS_PER_RUN);
+  assert.equal(JSON.parse(db.table.get("general").pending_pins).ids.length, 45 - PINS_PER_RUN);
+
+  mock([]);
+  await autoPin(
+    interaction("setup", [
+      { name: "channel", value: "general" },
+      { name: "rule", value: "confirmed plans" },
+      { name: "time", value: "11pm" },
+      { name: "max", value: 5 },
+    ]),
+    { DB: db, TIMEZONE: "America/New_York" },
+  );
+  assert.equal(db.table.get("general").pending_pins, null, "old queue cleared on setup update");
+  assert.equal(db.table.get("general").rule, "confirmed plans");
+  assert.equal(db.table.get("general").max_pins, 5);
+
+  const afterCalls = mock([["/channels/general/messages/pins/", () => new Response(null, { status: 204 })]]);
+  db.table.get("general").last_sent = "2026-11-16";
+  assert.equal(await runDueAutoPins({ DB: db }, { now: NOW }), 0);
+  assert.equal(afterCalls.filter((c) => c.method === "PUT").length, 0, "no leftover pins from old settings");
+});
+
+test("queued batches do not crowd out other late-night channels past the midnight grace period", async () => {
+  const db = fakeDb();
+  const channels = ["c1", "c2", "c3", "c4", "c5", "c6"];
+  for (const ch of channels) {
+    db.table.set(ch, {
+      channel_id: ch, guild_id: "g", rule: "plans", hour: 23, minute: 55, report_channel_id: "bot", last_sent: null, max_pins: 50,
+    });
+  }
+  const calls = mock([
+    ai(Array.from({ length: 45 }, (_, i) => i)),
+    ["/messages/pins/", () => new Response(null, { status: 204 })],
+    ["/messages", () => lots(45)],
+  ]);
+
+  // Step 5 minutes at a time from 11:55pm through 1:25am (19 ticks: 6 initial scans + 12 follow-up batches + 1 idle).
+  const tickAt = (step) => {
+    const total = 23 * 60 + 55 + step * 5;
+    const nextDay = total >= 1440;
+    return { date: nextDay ? "2026-11-17" : "2026-11-16", day: nextDay ? 17 : 16, weekday: nextDay ? 2 : 1, minutes: total % 1440 };
+  };
+
+  for (let step = 0; step < 6; step++) {
+    assert.equal(await runDueAutoPins({ DB: db }, { now: tickAt(step) }), 1);
+  }
+  for (const ch of channels) {
+    assert.equal(db.table.get(ch).last_sent, "2026-11-16", `${ch} started before the grace period expired`);
+  }
+
+  for (let step = 6; step < 18; step++) {
+    assert.equal(await runDueAutoPins({ DB: db }, { now: tickAt(step) }), 1);
+  }
+  assert.equal(await runDueAutoPins({ DB: db }, { now: tickAt(18) }), 0, "all batches finished");
+
+  for (const ch of channels) {
+    assert.equal(db.table.get(ch).pending_pins, null, `${ch} queue cleared`);
+    const chPins = calls.filter((c) => c.method === "PUT" && c.url.includes(`/channels/${ch}/messages/pins/`)).length;
+    assert.equal(chPins, 45, `${ch} pinned all 45 matches`);
+  }
 });
