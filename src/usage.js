@@ -19,7 +19,13 @@ export class AiLimitError extends UserFacingError {
 const ensured = new WeakMap();
 
 function ensureTable(db) {
-  if (!ensured.has(db)) ensured.set(db, createTable(db));
+  if (!ensured.has(db)) {
+    // Forget a failed check so the next request tries again.
+    ensured.set(db, createTable(db).catch((err) => {
+      ensured.delete(db);
+      throw err;
+    }));
+  }
   return ensured.get(db);
 }
 

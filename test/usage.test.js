@@ -117,6 +117,25 @@ test("parallel AI requests share one table check and one write each", async () =
   assert.equal(sql.length, 14);
 });
 
+test("a failed table check is retried on the next request", async () => {
+  const calls = mock();
+  const db = sqliteD1();
+  const prepare = db.prepare;
+  let fail = true;
+  db.prepare = (s) => {
+    if (fail && s.includes("CREATE TABLE")) {
+      fail = false;
+      return { run: async () => { throw new Error("D1 is down"); } };
+    }
+    return prepare(s);
+  };
+  const env = { DB: db, ANTHROPIC_API_KEY: "k" };
+  const body = { max_tokens: 10, messages: [{ role: "user", content: "hi" }] };
+  await assert.rejects(callClaude(env, body), /D1 is down/);
+  await callClaude(env, body);
+  assert.equal(anthropicCalls(calls), 1);
+});
+
 test("scheduled AI calls count toward the daily total", async () => {
   const calls = mock();
   const env = { DB: sqliteD1(), ANTHROPIC_API_KEY: "k", AI_DAILY_LIMIT_TOTAL: "2" };
