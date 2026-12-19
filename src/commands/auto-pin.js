@@ -156,7 +156,10 @@ export async function autoPin(interaction, env) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(channel_id) DO UPDATE SET rule = excluded.rule, hour = excluded.hour, minute = excluded.minute,
          report_channel_id = excluded.report_channel_id, last_sent = excluded.last_sent, max_pins = excluded.max_pins,
-         pending_pins = NULL`,
+         pending_pins = CASE
+           WHEN auto_pins.rule IS NOT excluded.rule OR COALESCE(auto_pins.max_pins, ${DEFAULT_MAX_PINS}) IS NOT excluded.max_pins THEN NULL
+           ELSE auto_pins.pending_pins
+         END`,
     )
       .bind(channelId, interaction.guild_id, rule, time.hour, time.minute, reportChannelId, lastSent, interaction.member?.user?.id ?? null, maxPins)
       .run();

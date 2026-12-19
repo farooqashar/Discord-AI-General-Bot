@@ -21,11 +21,14 @@ function fakeDb() {
         const next = Object.fromEntries(cols.map((c, i) => [c, args[i] ?? null]));
         if (prev && /ON CONFLICT/i.test(sql)) {
           const updateClause = sql.split(/DO UPDATE SET/i)[1] ?? "";
-          table.set(args[0], {
-            ...prev,
-            ...next,
-            ...(/pending_pins\s*=\s*NULL/i.test(updateClause) ? { pending_pins: null } : {}),
-          });
+          let pending_pins = prev.pending_pins ?? null;
+          if (/pending_pins\s*=\s*NULL/i.test(updateClause)) {
+            pending_pins = null;
+          } else if (/pending_pins\s*=\s*CASE/i.test(updateClause)) {
+            const changed = prev.rule !== next.rule || (prev.max_pins ?? 5) !== next.max_pins;
+            pending_pins = changed ? null : (prev.pending_pins ?? null);
+          }
+          table.set(args[0], { ...prev, ...next, pending_pins });
         } else {
           table.set(args[0], next);
         }
@@ -359,6 +362,41 @@ test("changing settings with /auto-pin setup clears queued pins from the old rul
   db.table.get("general").last_sent = "2026-11-16";
   assert.equal(await runDueAutoPins({ DB: db }, { now: NOW }), 0);
   assert.equal(afterCalls.filter((c) => c.method === "PUT").length, 0, "no leftover pins from old settings");
+});
+
+test("editing only the report channel keeps queued pins and sends the report to the new channel", async () => {
+  const db = fakeDb();
+  db.table.set("general", {
+    channel_id: "general", guild_id: "g", rule: "restaurant recs", hour: 23, minute: 0, report_channel_id: "old-report", last_sent: null, max_pins: 30,
+  });
+  mock([
+    ai(Array.from({ length: 25 }, (_, i) => i)),
+    ["/channels/general/messages/pins/", () => new Response(null, { status: 204 })],
+    ["/channels/general/messages", () => lots(25)],
+  ]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(JSON.parse(db.table.get("general").pending_pins).ids.length, 25 - PINS_PER_RUN);
+
+  mock([]);
+  await autoPin(
+    interaction("setup", [
+      { name: "channel", value: "general" },
+      { name: "rule", value: "restaurant recs" },
+      { name: "time", value: "11pm" },
+      { name: "report", value: "new-report" },
+      { name: "max", value: 30 },
+    ]),
+    { DB: db, TIMEZONE: "America/New_York" },
+  );
+  assert.equal(JSON.parse(db.table.get("general").pending_pins).ids.length, 25 - PINS_PER_RUN, "queue preserved");
+
+  db.table.get("general").last_sent = "2026-11-16";
+  const finishCalls = mock([["/channels/general/messages/pins/", () => new Response(null, { status: 204 })]]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(db.table.get("general").pending_pins, null);
+  assert.equal(finishCalls.filter((c) => c.method === "PUT").length, 25 - PINS_PER_RUN);
+  assert.ok(finishCalls.some((c) => c.method === "POST" && c.url.endsWith("/channels/new-report/messages")), "report goes to new channel");
+  assert.ok(!finishCalls.some((c) => c.method === "POST" && c.url.endsWith("/channels/old-report/messages")), "old report channel not used");
 });
 
 test("queued batches do not crowd out other late-night channels past the midnight grace period", async () => {
