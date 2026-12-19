@@ -21,6 +21,11 @@ import {
 import { isPublicChannel } from "./stats.js";
 
 const BACKFILL_MESSAGES = 500;
+// Older history is imported a bit at a time on the 5-minute runs, so a big
+// channel never blows a run's request limit: 200 messages is 2 Discord reads
+// plus at most 5 AI checks.
+const BACKFILL_STEP = 200;
+const BACKFILL_DONE = "done";
 const AI_BATCH = 40;
 
 export async function ensureQuoteTables(env) {
@@ -52,6 +57,9 @@ export async function ensureQuoteTables(env) {
   ).run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_quotes_guild ON quotes (guild_id, posted_at)").run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_quotes_speaker ON quotes (guild_id, speaker_id)").run();
+  // How far back the history import has got: the oldest message read so far,
+  // "done" once it reaches the start of the channel, NULL if it never ran.
+  await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN backfill_before TEXT").run().catch(() => {});
 }
 
 const OPEN = `"“„«`;
@@ -265,7 +273,48 @@ export async function syncQuoteBook(env, book) {
   return { added: found.length };
 }
 
-/** Runs from the 5-minute cron: sync up to `limit` quote books. */
+const setBackfill = (env, guildId, value) =>
+  env.DB.prepare("UPDATE quote_books SET backfill_before = ? WHERE guild_id = ?").bind(value, guildId).run();
+
+/**
+ * Import the next older slice of a quotes channel's history, so the Quote Book
+ * eventually covers everything ever posted there, not just the last 500
+ * messages read at setup. Books set up before this existed start from their
+ * oldest saved quote. Returns how many quotes it saved.
+ */
+export async function backfillQuoteBook(env, book) {
+  if (book.backfill_before === BACKFILL_DONE) return 0;
+  let before = book.backfill_before;
+  if (!before) {
+    const oldest = await env.DB.prepare("SELECT message_id FROM quotes WHERE guild_id = ? AND channel_id = ? ORDER BY posted_at LIMIT 1")
+      .bind(book.guild_id, book.channel_id)
+      .first();
+    before = oldest?.message_id ?? null;
+  }
+
+  const messages = [];
+  while (messages.length < BACKFILL_STEP) {
+    const limit = Math.min(100, BACKFILL_STEP - messages.length);
+    const page = await discordApi(env, `/channels/${book.channel_id}/messages?limit=${limit}${before ? `&before=${before}` : ""}`);
+    messages.push(...page);
+    if (page.length < limit) break;
+    before = oldestId(page);
+  }
+  if (!messages.length) {
+    await setBackfill(env, book.guild_id, BACKFILL_DONE);
+    return 0;
+  }
+
+  const { found, failed } = await extractQuotes(env, messages);
+  await saveQuotes(env, book.guild_id, book.channel_id, found);
+  // If the AI couldn't check some, leave the cursor so the next run redoes this slice (saving is idempotent).
+  if (failed.length) return found.length;
+  await fixMentionSpeakers(env, book.guild_id).catch((err) => console.warn(`Couldn't name mentioned speakers in ${book.guild_id}:`, err.message));
+  await setBackfill(env, book.guild_id, messages.length < BACKFILL_STEP ? BACKFILL_DONE : oldestId(messages));
+  return found.length;
+}
+
+/** Runs from the 5-minute cron: sync up to `limit` quote books, then import older history for one. */
 export async function syncDueQuoteBooks(env, { limit = 2 } = {}) {
   if (!env.DB) return 0;
   await ensureQuoteTables(env);
@@ -279,6 +328,11 @@ export async function syncDueQuoteBooks(env, { limit = 2 } = {}) {
         console.warn(`Quote Book channel ${book.channel_id} is gone or unreadable; leaving it for an admin to fix`);
       }
     }
+  }
+  const { results: all } = await env.DB.prepare("SELECT * FROM quote_books").all();
+  const behind = all.find((b) => b.backfill_before !== BACKFILL_DONE);
+  if (behind) {
+    await backfillQuoteBook(env, behind).catch((err) => console.error(`Quote Book history import for ${behind.guild_id} failed:`, err));
   }
   return results.length;
 }
@@ -332,10 +386,15 @@ export async function quotes(interaction, env) {
     await saveQuotes(env, guildId, channelId, found);
     await fixMentionSpeakers(env, guildId);
     await env.DB.prepare("UPDATE quote_books SET last_message_id = ? WHERE guild_id = ?").bind(history.length ? newestId(history) : null, guildId).run();
+    // A channel with more than that keeps importing older messages in the background.
+    const more = history.length >= BACKFILL_MESSAGES;
+    await setBackfill(env, guildId, more ? oldestId(history) : BACKFILL_DONE);
 
     await reply(
       `📖 The Quote Book is on for <#${channelId}>. I saved **${found.length}** quote${found.length === 1 ? "" : "s"} from the last ${history.length} messages ` +
-        `and will keep adding new ones every few minutes.\nBrowse them: ${siteUrl(env, guildId)}`,
+        `and will keep adding new ones every few minutes.` +
+        (more ? " Older quotes are importing in the background and will show up over the next few hours." : "") +
+        `\nBrowse them: ${siteUrl(env, guildId)}`,
     );
     return;
   }

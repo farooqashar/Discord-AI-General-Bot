@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { detectQuote, extractQuotes, formatQuote, quotes, syncQuoteBook } from "../src/commands/quotes.js";
+import { backfillQuoteBook, detectQuote, extractQuotes, formatQuote, quotes, syncDueQuoteBooks, syncQuoteBook } from "../src/commands/quotes.js";
 import { finishLogin, safeNext, startLogin } from "../src/web/auth.js";
 import { dailyIndex, escapeHtml, handleWeb, highlight, renderQuoteBook } from "../src/web/quotes-site.js";
 
@@ -42,6 +42,8 @@ function fakeDb() {
         books.set(guild_id, { guild_id, guild_name, channel_id, last_message_id });
       } else if (sql.startsWith("UPDATE quote_books SET last_message_id")) {
         books.get(args[1]).last_message_id = args[0];
+      } else if (sql.startsWith("UPDATE quote_books SET backfill_before")) {
+        books.get(args[1]).backfill_before = args[0];
       } else if (sql.startsWith("INSERT OR IGNORE INTO quotes")) {
         const [message_id, guild_id, channel_id, text, speaker, speaker_id, poster_id, poster_name, posted_at, stars, reactions, pinned] = args;
         if (!quotesT.has(message_id)) {
@@ -90,6 +92,10 @@ function fakeDb() {
       if (sql.includes("FROM web_session_checks")) return checks.get(`${args[0]}/${args[1]}`) ?? null;
       if (sql.includes("FROM web_sessions")) return sessions.get(args[0]) ?? null;
       if (sql.includes("FROM quote_books")) return books.get(args[0]) ?? null;
+      if (sql.includes("ORDER BY posted_at LIMIT 1")) {
+        const rows = [...quotesT.values()].filter((q) => q.guild_id === args[0] && q.channel_id === args[1]);
+        return rows.sort((a, b) => a.posted_at - b.posted_at)[0] ?? null;
+      }
       const rows = [...quotesT.values()].filter((q) => q.guild_id === args[0]);
       return rows[0] ?? null;
     },
@@ -601,4 +607,81 @@ test("search matches %, _ and \\ literally, not as LIKE wildcards", { skip: !sql
   assert.deepEqual(await search("\\"), ["saved it to C:\\temp"]);
   assert.deepEqual(await search("bagels"), ["50% off bagels", "I ate 500 bagels"]);
   assert.match(await (await renderQuoteBook({ DB: d1 }, { guild_id: "1" }, {}, new URLSearchParams({ q: "50%" }))).text(), /<mark>50%<\/mark>/);
+});
+
+// --- importing the whole history ---
+
+/** A fake quotes channel of `n` messages (ids 1..n), served newest first like Discord, honoring limit/before. */
+function channelOf(n) {
+  const all = Array.from({ length: n }, (_, i) => msg(String(i + 1), `"quote ${i + 1}" - Sunny`)).reverse();
+  return (url) => {
+    const u = new URL(url);
+    const limit = Number(u.searchParams.get("limit"));
+    const before = u.searchParams.get("before");
+    return all.filter((m) => !before || BigInt(m.id) < BigInt(before)).slice(0, limit);
+  };
+}
+const noAi = ["anthropic", () => ({ content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [] } }] })];
+
+test("setup on a big channel imports the newest 500 and keeps going back in later runs until it reaches the start", async () => {
+  const db = fakeDb();
+  const base = { application_id: "app", token: "t", channel_id: "q", guild_id: "g", member: { user: { id: "me" }, permissions: MANAGE } };
+  const calls = mock([
+    ["/guilds/g", () => ({ id: "g", name: "MIT friends", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/q/messages", channelOf(1150)],
+    ["/channels/q", () => ({ id: "q", permission_overwrites: [] })],
+    noAi,
+  ]);
+  await quotes({ ...base, data: { name: "quotes", options: [{ type: 1, name: "setup", options: [] }] } }, { DB: db });
+  assert.equal(db.quotes.size, 500);
+  assert.equal(db.books.get("g").backfill_before, "651", "remembers the oldest message read");
+  const reply = calls.filter((c) => c.url.endsWith("/messages/@original")).at(-1);
+  assert.match(JSON.parse(reply.body).content, /Older quotes are importing in the background/);
+
+  for (let i = 0; i < 3; i++) await syncDueQuoteBooks({ DB: db });
+  assert.equal(db.quotes.size, 1100, "200 older messages per run");
+  await syncDueQuoteBooks({ DB: db });
+  assert.equal(db.quotes.size, 1150, "reached the very first message");
+  assert.ok(db.quotes.has("1"));
+  assert.equal(db.books.get("g").backfill_before, "done");
+
+  const reads = calls.length;
+  await syncDueQuoteBooks({ DB: db });
+  assert.ok(!calls.slice(reads).some((c) => c.url.includes("before=")), "stops once it's done");
+});
+
+test("a small channel is fully imported at setup", async () => {
+  const db = fakeDb();
+  const base = { application_id: "app", token: "t", channel_id: "q", guild_id: "g", member: { user: { id: "me" }, permissions: MANAGE } };
+  const calls = mock([
+    ["/guilds/g", () => ({ id: "g", name: "x", roles: [{ id: "g", permissions: READ }] })],
+    ["/channels/q/messages", channelOf(30)],
+    ["/channels/q", () => ({ id: "q", permission_overwrites: [] })],
+    noAi,
+  ]);
+  await quotes({ ...base, data: { name: "quotes", options: [{ type: 1, name: "setup", options: [] }] } }, { DB: db });
+  assert.equal(db.books.get("g").backfill_before, "done");
+  assert.doesNotMatch(JSON.parse(calls.filter((c) => c.url.endsWith("/messages/@original")).at(-1).body).content, /background/);
+});
+
+test("a Quote Book set up before this starts importing from its oldest saved quote", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "300" });
+  for (const id of ["250", "120", "200"]) {
+    db.quotes.set(id, { message_id: id, guild_id: "g", channel_id: "q", text: "x", posted_at: Number(id) });
+  }
+  const calls = mock([["/channels/q/messages", channelOf(300)], noAi]);
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  assert.ok(calls[0].url.includes("before=120"), "picks up where the old 500-message import stopped");
+  assert.ok(db.quotes.has("1") && db.quotes.has("119"));
+  assert.equal(db.books.get("g").backfill_before, "done");
+});
+
+test("if the AI check fails, the history import redoes that slice next time", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", backfill_before: "500" });
+  const chatter = (url) => channelOf(499)(url).map((m) => ({ ...m, content: "just chatting" }));
+  mock([["/channels/q/messages", chatter], ["anthropic", () => new Response("overloaded", { status: 529 })]]);
+  await backfillQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.books.get("g").backfill_before, "500", "cursor didn't move");
 });
