@@ -4,6 +4,7 @@ import { buildDigest, digest, postDueDigests, tidyDigest } from "../src/commands
 import { buildWrapped, postDueWrapped, wrapped } from "../src/commands/wrapped.js";
 import worker, { SCHEDULED_POSTS_CRON } from "../src/index.js";
 import { dueDate, dueInOrder, initialLastSent, isDue, localNow, parseScheduleTime, parseTime } from "../src/schedule.js";
+import { allowAiUsage } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -38,7 +39,7 @@ function fakeDb() {
     all: async () => ({ results: [...tableOf(sql).values()] }),
     first: async () => tableOf(sql).get(args[0]) ?? null,
   });
-  return { tables, prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }) };
+  return allowAiUsage({ tables, prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }) });
 }
 
 function mock(handlers) {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { postDueReminders, remind, reminders } from "../src/commands/remind.js";
 import { syncCommandsIfChanged } from "../src/register.js";
+import { allowAiUsage } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -42,7 +43,7 @@ function fakeDb(rows = []) {
       return { results: due.slice(0, 25) };
     },
   });
-  return { table, prepare: (sql) => ({ ...stmt(sql, []), bind: (...args) => stmt(sql, args) }) };
+  return allowAiUsage({ table, prepare: (sql) => ({ ...stmt(sql, []), bind: (...args) => stmt(sql, args) }) });
 }
 
 /** Answer every Discord call with `respond()`, recording the channels posted to. */

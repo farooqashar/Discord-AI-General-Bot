@@ -17,6 +17,14 @@ DEFAULT_AREA = "New York, NY"
 # Your Discord Application ID (not a secret). Lets the bot re-register its
 # slash commands automatically after a deploy changes them.
 DISCORD_APP_ID = "1570256194399117313"
+# Daily caps on AI requests (each Claude call, including each round of a web
+# search), so nobody can run up the Anthropic bill. Reset at midnight UTC.
+AI_DAILY_LIMIT_PER_USER = "50"
+AI_DAILY_LIMIT_PER_SERVER = "300"
+AI_DAILY_LIMIT_TOTAL = "1500"
+# Optional: comma-separated server IDs. When set, slash commands only work in
+# these servers. Leave empty to allow any server the bot is in.
+ALLOWED_GUILD_IDS = ""
 # Where the bot's web pages (the Quote Book) are served.
 PUBLIC_URL = "https://discord-ai-general-bot.asharfarooq.workers.dev"
 

@@ -2,6 +2,7 @@
 
 import { COMMANDS } from "./command-definitions.js";
 import { UserFacingError } from "./discord.js";
+import { spendAiRequest } from "./usage.js";
 
 const API_URL = "https://api.anthropic.com/v1/messages";
 const API_VERSION = "2023-06-01";
@@ -69,6 +70,7 @@ export function withAiDeadline(env, ms = env.aiTimeoutMs ?? AI_TIMEOUT_MS) {
 export async function callClaude(env, body) {
   const timeoutMs = Math.min(env.aiTimeoutMs ?? AI_TIMEOUT_MS, (env.aiDeadline ?? Infinity) - Date.now());
   if (timeoutMs <= 0) throw new AiTimeoutError("AI request timed out before it started");
+  await spendAiRequest(env);
   let message;
   try {
     const res = await fetch(API_URL, {

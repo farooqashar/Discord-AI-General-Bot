@@ -34,6 +34,8 @@ export const MAX_PINS_LIMIT = 50;
 // Each pin is its own request and a scheduled run gets 50, so pin at most
 // this many per run and leave the rest for the next runs.
 export const PINS_PER_RUN = 20;
+// Each auto-pin channel makes a paid AI call every day.
+export const MAX_PER_SERVER = 10;
 // Give up on a batch that keeps failing instead of retrying it forever.
 const MAX_BATCH_TRIES = 3;
 const PREVIEW_LINES = 8;
@@ -151,6 +153,12 @@ export async function autoPin(interaction, env) {
     const reportChannelId = getOption(interaction, "report") ?? null;
     const maxPins = clampMax(getOption(interaction, "max"));
     const lastSent = initialLastSent({ frequency: "daily", ...time }, localNow(timeZone));
+    const { results: existing } = await env.DB.prepare("SELECT channel_id FROM auto_pins WHERE guild_id = ?")
+      .bind(interaction.guild_id)
+      .all();
+    if (existing.filter((p) => p.channel_id !== channelId).length >= MAX_PER_SERVER) {
+      throw new UserFacingError(`This server already has ${MAX_PER_SERVER} auto-pin channels. Stop one with \`/auto-pin off\` first.`);
+    }
     await env.DB.prepare(
       `INSERT INTO auto_pins (channel_id, guild_id, rule, hour, minute, report_channel_id, last_sent, created_by, max_pins)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)

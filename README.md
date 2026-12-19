@@ -123,6 +123,8 @@ To keep the bot in a single channel, go to Server Settings → Integrations → 
 
 - **Cloudflare:** the free plan covers this easily (100,000 requests a day, plus D1 and cron triggers).
 - **Anthropic:** pay as you go. `/research` and `/food` also pay a per-search fee (1¢ each), capped at 4 and 3 searches per run. Set a monthly spend limit in the Anthropic Console.
+- **AI spend caps:** every Claude request counts against daily caps: 50 per person, 300 per server and 1,500 in total (`AI_DAILY_LIMIT_PER_USER`, `AI_DAILY_LIMIT_PER_SERVER`, `AI_DAILY_LIMIT_TOTAL` in `wrangler.toml`). Scheduled jobs count toward the total. Past a cap, commands reply with a short notice until midnight UTC. A server can have up to 10 daily digests and 10 auto-pin channels.
+- **Who can use the bot:** turn off **Public Bot** under Bot in the Discord Developer Portal so only you can add it to servers, or set `ALLOWED_GUILD_IDS` in `wrangler.toml` to the servers it should answer in.
 - **Research time:** background work on Workers gets about 30 seconds after the "thinking…" reply. A capped research run normally fits. Slash commands give the AI about 25 seconds in total, then reply "⏱️ That took too long…" instead of hanging; if that happens often, move `/research` to a Cloudflare Workflow. Scheduled jobs give each AI call up to 60 seconds, then log it and move on.
 - **Message length:** Discord messages max out at 2,000 characters, so long answers are split across several messages.
 - **@mentions:** the bot doesn't stay connected to Discord, so it answers @mentions only in channels turned on with `/listen`, and up to about a minute late (see [@mentions](#mentions)).

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { isForBot, listen, pollMentions } from "../src/commands/listen.js";
+import { allowAiUsage } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -12,13 +13,13 @@ const BOT = "bot";
 /** A tiny in-memory stand-in for the D1 watched_channels table. */
 function fakeDb(rows = []) {
   const table = new Map(rows.map((r) => [r.channel_id, { ...r }]));
-  return {
+  return allowAiUsage({
     table,
     prepare: (sql) => ({
       bind: (...args) => stmt(sql, args),
       ...stmt(sql, []),
     }),
-  };
+  });
   function stmt(sql, args) {
     return {
       run: async () => {
@@ -99,6 +100,16 @@ test("answers new mentions as a reply, with recent chat as context, and claims t
   assert.equal(sent[0].body.content, "Joe's Shanghai, get the soup dumplings.");
   assert.deepEqual(sent[0].body.message_reference, { message_id: "102", fail_if_not_exists: false });
   assert.deepEqual(sent[0].body.allowed_mentions, { parse: [], replied_user: true });
+});
+
+test("ignores mentions in servers left out of ALLOWED_GUILD_IDS", async () => {
+  const db = fakeDb([{ channel_id: "c1", guild_id: "mallory", last_seen_id: "100" }]);
+  const calls = mock([
+    ["anthropic", () => assert.fail("no AI call")],
+    ["after=100", () => [msg("101", `<@${BOT}> hi`, { mentions: [{ id: BOT }] })]],
+  ]);
+  await pollMentions({ DB: db, DISCORD_APP_ID: BOT, ALLOWED_GUILD_IDS: "mine" });
+  assert.equal(calls.length, 0);
 });
 
 test("does nothing when there are no new messages or no mentions", async () => {
