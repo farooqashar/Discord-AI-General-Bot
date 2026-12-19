@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { PINS_PER_RUN, autoPin, findMatches, pinAll, runDueAutoPins } from "../src/commands/auto-pin.js";
 import { replyFlags } from "../src/index.js";
+import { allowAiUsage } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -46,7 +47,7 @@ function fakeDb() {
     all: async () => ({ results: [...table.values()] }),
     first: async () => table.get(args[0]) ?? null,
   });
-  return { table, prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }) };
+  return allowAiUsage({ table, prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }) });
 }
 
 function mock(handlers) {
