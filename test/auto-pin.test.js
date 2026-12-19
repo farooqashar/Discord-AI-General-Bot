@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { autoPin, findMatches, pinAll, runDueAutoPins } from "../src/commands/auto-pin.js";
+import { PINS_PER_RUN, autoPin, findMatches, pinAll, runDueAutoPins } from "../src/commands/auto-pin.js";
 import { replyFlags } from "../src/index.js";
 
 const realFetch = globalThis.fetch;
@@ -17,7 +17,7 @@ function fakeDb() {
   const stmt = (sql, args = []) => ({
     run: async () => {
       if (sql.startsWith("INSERT")) table.set(args[0], Object.fromEntries(cols.map((c, i) => [c, args[i] ?? null])));
-      if (sql.startsWith("UPDATE")) table.get(args[1]).last_sent = args[0];
+      if (sql.startsWith("UPDATE")) table.get(args[1])[sql.includes("pending_pins") ? "pending_pins" : "last_sent"] = args[0];
       if (sql.startsWith("DELETE")) return { meta: { changes: table.delete(args[0]) ? 1 : 0 } };
       return { meta: { changes: 1 } };
     },
@@ -179,8 +179,8 @@ test("previewing a private channel replies privately", async () => {
   assert.equal(await replyFlags(i, {}), 1 << 6);
 });
 
-test("the daily limit is adjustable, capped at 20, and passed to the AI", async () => {
-  const many = Array.from({ length: 30 }, (_, i) => ({
+test("the daily limit is adjustable, capped at 50, and passed to the AI", async () => {
+  const many = Array.from({ length: 60 }, (_, i) => ({
     id: String(100 - i),
     content: `"quote ${i}" - sam`,
     timestamp: iso(1),
@@ -190,13 +190,13 @@ test("the daily limit is adjustable, capped at 20, and passed to the AI", async 
   mock([
     ["anthropic", (_u, body) => {
       maxItems = body.tools[0].input_schema.properties.indexes.maxItems;
-      return { content: [{ type: "tool_use", name: "pick_messages", input: { indexes: Array.from({ length: 30 }, (_, i) => i) } }] };
+      return { content: [{ type: "tool_use", name: "pick_messages", input: { indexes: Array.from({ length: 60 }, (_, i) => i) } }] };
     }],
     ["/channels/quotes/messages", () => many],
   ]);
   assert.equal((await findMatches({}, "quotes", "quotes", 12)).length, 12);
   assert.equal(maxItems, 12);
-  assert.equal((await findMatches({}, "quotes", "quotes", 99)).length, 20, "never more than 20");
+  assert.equal((await findMatches({}, "quotes", "quotes", 99)).length, 50, "never more than 50");
   assert.equal((await findMatches({}, "quotes", "quotes", null)).length, 5, "default 5");
 });
 
@@ -228,4 +228,88 @@ test("a private channel's auto-pin only shows up in /auto-pin list there", async
   await autoPin(list("planning"), { DB });
   assert.match(lastEdit(failed).content, /Sam's surprise party/);
   assert.doesNotMatch(lastEdit(failed).content, /restaurant recs/);
+});
+
+const lots = (n) =>
+  Array.from({ length: n }, (_, i) => ({
+    id: String(1000 + i),
+    content: `plan ${i}`,
+    timestamp: iso(1),
+    author: { id: "s", username: "sam" },
+  }));
+const NOW = { date: "2026-11-16", day: 16, weekday: 1, minutes: 23 * 60 + 2 };
+
+test("more than one run's worth of pins goes out in batches with one report at the end", async () => {
+  const db = fakeDb();
+  db.table.set("general", { channel_id: "general", guild_id: "g", rule: "plans", hour: 23, minute: 0, report_channel_id: "bot", last_sent: null, max_pins: 50 });
+  const calls = mock([
+    ai(Array.from({ length: 45 }, (_, i) => i)),
+    ["/channels/general/messages/pins/", () => new Response(null, { status: 204 })],
+    ["/channels/general/messages", () => lots(45)],
+  ]);
+  const puts = () => calls.filter((c) => c.method === "PUT").length;
+  const reports = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/channels/bot/messages"));
+
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(puts(), PINS_PER_RUN, "first run stays under the request limit");
+  assert.equal(reports().length, 0, "no report until every pin is done");
+  assert.equal(JSON.parse(db.table.get("general").pending_pins).ids.length, 45 - PINS_PER_RUN);
+
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(puts(), 2 * PINS_PER_RUN);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(puts(), 45);
+  assert.equal(db.table.get("general").pending_pins, null, "queue cleared");
+  assert.equal(calls.filter((c) => c.url.includes("anthropic")).length, 1, "the AI only picks once");
+
+  const text = reports().map((r) => r.body.content).join("\n");
+  assert.match(text, /^📌 Pinned 45 messages in <#general> today:/);
+  assert.equal(text.match(/discord\.com\/channels\/g\/general\//g).length, 45, "every pin linked");
+  assert.ok(reports().every((r) => r.body.content.length <= 2000), "split to fit Discord's limit");
+  assert.equal(await runDueAutoPins({ DB: db }, { now: NOW }), 0, "nothing left and not due again today");
+});
+
+test("a run that dies partway leaves the batch for the next run, and gives up after 3 tries", async () => {
+  const db = fakeDb();
+  db.table.set("general", {
+    channel_id: "general", guild_id: "g", rule: "plans", hour: 23, minute: 0, report_channel_id: "bot", last_sent: "2026-11-16",
+    pending_pins: JSON.stringify({ ids: ["1", "2"], pinned: ["0"], tries: 0 }),
+  });
+  mock([["/messages/pins/", () => { throw new Error("Too many subrequests."); }]]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.deepEqual(JSON.parse(db.table.get("general").pending_pins).ids, ["1", "2"], "kept for a retry");
+
+  const calls = mock([["/messages/pins/", () => new Response(null, { status: 204 })]]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(db.table.get("general").pending_pins, null);
+  const report = calls.find((c) => c.method === "POST" && c.url.endsWith("/channels/bot/messages"));
+  assert.match(report.body.content, /Pinned 3 messages/, "counts pins from earlier runs too");
+
+  db.table.get("general").pending_pins = JSON.stringify({ ids: ["9"], pinned: [], tries: 3 });
+  const gaveUp = mock([]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(db.table.get("general").pending_pins, null, "stops retrying");
+  assert.ok(!gaveUp.some((c) => c.method === "PUT"));
+});
+
+test("a full channel stops the batches and says so", async () => {
+  const db = fakeDb();
+  db.table.set("general", {
+    channel_id: "general", guild_id: "g", rule: "plans", hour: 23, minute: 0, report_channel_id: "bot", last_sent: "2026-11-16",
+    pending_pins: JSON.stringify({ ids: Array.from({ length: 30 }, (_, i) => String(i)), pinned: [], tries: 0 }),
+  });
+  const calls = mock([["/messages/pins/", () => new Response('{"code":30003}', { status: 400 })]]);
+  await runDueAutoPins({ DB: db }, { now: NOW });
+  assert.equal(db.table.get("general").pending_pins, null);
+  const report = calls.find((c) => c.method === "POST" && c.url.endsWith("/channels/bot/messages"));
+  assert.match(report.body.content, /250-pin limit/);
+});
+
+test("the preview shows the first few picks and counts the rest", async () => {
+  const calls = mock([ai(Array.from({ length: 30 }, (_, i) => i)), ["/channels/general/messages", () => lots(30)]]);
+  await autoPin(interaction("now", [{ name: "channel", value: "general" }, { name: "rule", value: "plans" }, { name: "max", value: 30 }]), { DB: fakeDb() });
+  const text = lastEdit(calls).content;
+  assert.match(text, /I'd pin 30/);
+  assert.match(text, /…and 22 more\.$/);
+  assert.ok(text.length <= 2000);
 });
