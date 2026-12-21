@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { isForBot, listen, pollMentions } from "../src/commands/listen.js";
-import { allowAiUsage } from "./fake-d1.js";
+import { allowAiUsage, sqliteD1 } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -209,4 +209,101 @@ test("@mention replies can search the web and know the real command list", async
   assert.match(request.system, /Don't offer anything else \(no polls/);
   const sent = calls.find((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST");
   assert.match(sent.body.content, /^Knicks won 112–104\.\n\n\*\*Sources\*\*\n1\. \[Knicks win\]\(<https:\/\/espn\.com\/x>\)$/);
+});
+
+test("@mentions over a daily AI cap get one notice per user per day without typing or reading history", async () => {
+  const db = sqliteD1();
+  db.sqlite.exec(`CREATE TABLE watched_channels (channel_id TEXT PRIMARY KEY, guild_id TEXT, last_seen_id TEXT, added_by TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()))`);
+  db.sqlite.prepare("INSERT INTO watched_channels (channel_id, guild_id, last_seen_id) VALUES ('c1', 'g1', '100')").run();
+
+  let batch = [
+    msg("101", `<@${BOT}> first question`, { mentions: [{ id: BOT }] }),
+    msg("102", `<@${BOT}> second question`, { mentions: [{ id: BOT }] }),
+    msg("103", `<@${BOT}> third question`, { mentions: [{ id: BOT }] }),
+  ];
+  const calls = mock([
+    ["anthropic", () => ({ content: [{ type: "text", text: "Here you go." }] })],
+    ["messages?limit=50&after=", () => batch],
+    ["before=", () => []],
+  ]);
+
+  const env = { DB: db, DISCORD_APP_ID: BOT, AI_DAILY_LIMIT_PER_USER: "1", AI_DAILY_LIMIT_PER_SERVER: "1" };
+  await pollMentions(env);
+
+  assert.equal(calls.filter((c) => c.url.includes("anthropic")).length, 1, "only the first mention reaches Anthropic");
+  assert.equal(calls.filter((c) => c.url.endsWith("/typing")).length, 1, "over-cap mentions don't trigger typing");
+  assert.equal(calls.filter((c) => c.url.includes("before=")).length, 1, "over-cap mentions don't fetch context");
+
+  const sent = calls.filter((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST");
+  assert.equal(sent.length, 2, "one answer plus one notice for the repeated over-cap mentions");
+  assert.equal(sent[0].body.content, "Here you go.");
+  assert.match(sent[1].body.content, /limit of 1 AI requests.*midnight UTC/);
+  assert.deepEqual(sent[1].body.message_reference, { message_id: "102", fail_if_not_exists: false });
+  assert.deepEqual(sent[1].body.allowed_mentions, { parse: [], replied_user: true });
+
+  // A different user hitting the server cap gets their own one-time notice, not repeated.
+  batch = [
+    msg("104", `<@${BOT}> hey`, { author: { id: "u2", username: "jo" }, mentions: [{ id: BOT }] }),
+    msg("105", `<@${BOT}> hello?`, { author: { id: "u2", username: "jo" }, mentions: [{ id: BOT }] }),
+  ];
+  await pollMentions(env);
+
+  const sentAfter = calls.filter((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST").slice(2);
+  assert.equal(sentAfter.length, 1);
+  assert.match(sentAfter[0].body.content, /This server has reached today's limit of 1 AI requests.*midnight UTC/);
+  assert.deepEqual(sentAfter[0].body.message_reference, { message_id: "104", fail_if_not_exists: false });
+});
+
+test("non-limit errors during @mention replies are still logged without replying", async () => {
+  const db = fakeDb([{ channel_id: "c1", guild_id: "g1", last_seen_id: "100" }]);
+  const calls = mock([
+    ["anthropic", () => new Response("overloaded", { status: 529 })],
+    ["after=100", () => [msg("101", `<@${BOT}> hi`, { mentions: [{ id: BOT }] })]],
+    ["before=", () => []],
+  ]);
+  const errors = [];
+  const realError = console.error;
+  console.error = (...args) => errors.push(args);
+  try {
+    await pollMentions({ DB: db, DISCORD_APP_ID: BOT });
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(calls.filter((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST").length, 0);
+  assert.equal(errors.length, 1);
+});
+
+test("a failed over-cap notice delivery releases the daily claim so a later mention can still notify", async () => {
+  const db = sqliteD1();
+  db.sqlite.exec(`CREATE TABLE watched_channels (channel_id TEXT PRIMARY KEY, guild_id TEXT, last_seen_id TEXT, added_by TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()))`);
+  db.sqlite.prepare("INSERT INTO watched_channels (channel_id, guild_id, last_seen_id) VALUES ('c1', 'g1', '100')").run();
+  // Pre-fill user cap so both mentions are over cap.
+  db.sqlite.exec(`CREATE TABLE ai_usage (day TEXT NOT NULL, scope TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, scope))`);
+  db.sqlite.prepare("INSERT INTO ai_usage (day, scope, count) VALUES (?, 'user:u1', 1)").run(new Date().toISOString().slice(0, 10));
+
+  let failPost = true;
+  let batch = [msg("101", `<@${BOT}> first`, { mentions: [{ id: BOT }] })];
+  const calls = mock([
+    ["messages?limit=50&after=", () => batch],
+    ["/channels/c1/messages", (_u, init) => {
+      if (init.method === "POST" && failPost) return new Response("Forbidden", { status: 403 });
+      return Response.json({ id: "sent" });
+    }],
+  ]);
+
+  const env = { DB: db, DISCORD_APP_ID: BOT, AI_DAILY_LIMIT_PER_USER: "1" };
+  const realError = console.error;
+  console.error = () => {};
+  try {
+    await pollMentions(env);
+    failPost = false;
+    batch = [msg("102", `<@${BOT}> second`, { mentions: [{ id: BOT }] })];
+    await pollMentions(env);
+  } finally {
+    console.error = realError;
+  }
+
+  const posts = calls.filter((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST");
+  assert.equal(posts.length, 2, "retried notice on the second mention after the first send failed");
+  assert.deepEqual(posts[1].body.message_reference, { message_id: "102", fail_if_not_exists: false });
 });

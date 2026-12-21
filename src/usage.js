@@ -100,6 +100,49 @@ export async function spendAiRequest(env) {
   throw new AiLimitError(full.message);
 }
 
+/**
+ * Check whether any daily AI cap is already reached without spending a request.
+ * Throws AiLimitError if a cap is full.
+ */
+export async function checkAiLimit(env) {
+  if (!env.DB) return;
+  await ensureTable(env.DB);
+  const day = today();
+  const scopes = usageScopes(env);
+  const { results } = await env.DB.prepare(
+    `SELECT scope, count FROM ai_usage WHERE day = ? AND scope IN (${scopes.map(() => "?").join(", ")})`,
+  )
+    .bind(day, ...scopes.map(({ scope }) => scope))
+    .all();
+  const counts = new Map(results.map((r) => [r.scope, r.count]));
+  const full = scopes.find(({ scope, limit }) => (counts.get(scope) ?? 0) >= limit);
+  if (full) throw new AiLimitError(full.message);
+}
+
+/**
+ * Claim today's one-time over-cap notice for `key` (e.g. "user:<id>").
+ * Returns true the first time today and false on later calls until midnight UTC.
+ */
+export async function claimLimitNotice(env, key) {
+  if (!env.DB) return true;
+  await ensureTable(env.DB);
+  const { meta } = await env.DB.prepare(
+    "INSERT OR IGNORE INTO ai_usage (day, scope, count) VALUES (?, ?, 1)",
+  )
+    .bind(today(), `notice:${key}`)
+    .run();
+  return Boolean(meta?.changes);
+}
+
+/** Release today's over-cap notice claim if sending the reply failed. */
+export async function releaseLimitNotice(env, key) {
+  if (!env.DB) return;
+  await ensureTable(env.DB);
+  await env.DB.prepare("DELETE FROM ai_usage WHERE day = ? AND scope = ?")
+    .bind(today(), `notice:${key}`)
+    .run();
+}
+
 /** Is the bot allowed to work here? Set ALLOWED_GUILD_IDS to limit it to your own servers. */
 export function guildAllowed(env, guildId) {
   const allowed = String(env.ALLOWED_GUILD_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);

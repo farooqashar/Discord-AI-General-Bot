@@ -17,7 +17,7 @@ import {
   splitMessage,
 } from "../discord.js";
 import { formatContext } from "./ask.js";
-import { guildAllowed } from "../usage.js";
+import { AiLimitError, checkAiLimit, claimLimitNotice, guildAllowed, releaseLimitNotice } from "../usage.js";
 
 
 // Keeps a burst of mentions from running up the bill or spamming the channel.
@@ -96,6 +96,7 @@ export function isForBot(message, botId) {
 const newer = (a, b) => (BigInt(a) > BigInt(b) ? 1 : -1);
 
 async function answer(env, channelId, message, botId) {
+  await checkAiLimit(env);
   // Show "Ashistant is typing…" while the answer is written.
   await discordApi(env, `/channels/${channelId}/typing`, { method: "POST" }).catch(() => {});
 
@@ -149,9 +150,24 @@ export async function pollMentions(env) {
       for (const message of forBot) {
         // The answer counts against the asker's and the server's daily AI caps.
         const aiUsage = { userId: message.author?.id, guildId: guildId ?? message.guild_id };
-        await answer({ ...env, aiUsage }, channelId, message, botId).catch((err) =>
-          console.error(`Couldn't answer message ${message.id} in ${channelId}:`, err),
-        );
+        const callEnv = { ...env, aiUsage };
+        await answer(callEnv, channelId, message, botId).catch(async (err) => {
+          if (err instanceof AiLimitError) {
+            const noticeKey = message.author?.id ? `user:${message.author.id}` : `channel:${channelId}`;
+            if (await claimLimitNotice(callEnv, noticeKey).catch(() => false)) {
+              await sendChannelMessage(env, channelId, {
+                content: `⚠️ ${err.message}`,
+                message_reference: { message_id: message.id, fail_if_not_exists: false },
+                allowed_mentions: { parse: [], replied_user: true },
+              }).catch(async (e) => {
+                console.error(`Couldn't send limit notice in ${channelId}:`, e);
+                await releaseLimitNotice(callEnv, noticeKey).catch(() => {});
+              });
+            }
+            return;
+          }
+          console.error(`Couldn't answer message ${message.id} in ${channelId}:`, err);
+        });
       }
     } catch (err) {
       // A deleted channel or missing permission: stop watching it.
