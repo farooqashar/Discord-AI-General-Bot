@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { backfillQuoteBook, detectQuote, extractQuotes, formatQuote, quotes, syncDueQuoteBooks, syncQuoteBook } from "../src/commands/quotes.js";
+import { BACKFILL_BUDGET_SHARE, backfillQuoteBook, detectQuote, ensureQuoteTables, extractQuotes, formatQuote, quotes, syncDueQuoteBooks, syncQuoteBook } from "../src/commands/quotes.js";
 import { finishLogin, safeNext, startLogin } from "../src/web/auth.js";
 import { dailyIndex, escapeHtml, handleWeb, highlight, renderQuoteBook } from "../src/web/quotes-site.js";
+import { sqliteD1 } from "./fake-d1.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -40,11 +41,15 @@ function fakeDb() {
     if (sql.startsWith("CREATE") || sql.startsWith("ALTER") || sql.startsWith("DELETE FROM web_sessions WHERE expires_at") || sql.includes("NOT IN")) return {};
     if (sql.startsWith("INSERT INTO quote_books")) {
       const [guild_id, guild_name, channel_id, last_message_id] = args;
-      books.set(guild_id, { guild_id, guild_name, channel_id, last_message_id, backfill_attempted_at: null });
+      books.set(guild_id, { guild_id, guild_name, channel_id, last_message_id, backfill_attempted_at: null, backfill_tries: 0, sync_tries: 0 });
     } else if (sql.startsWith("UPDATE quote_books SET last_message_id")) {
-      books.get(args[1]).last_message_id = args[0];
+      const b = books.get(args.at(-1));
+      b.last_message_id = args[0];
+      if (sql.includes("sync_tries")) b.sync_tries = args[1];
     } else if (sql.startsWith("UPDATE quote_books SET backfill_before")) {
-      books.get(args[1]).backfill_before = args[0];
+      const b = books.get(args.at(-1));
+      b.backfill_before = args[0];
+      if (sql.includes("backfill_tries")) b.backfill_tries = args[1];
     } else if (sql.startsWith("UPDATE quote_books SET backfill_attempted_at")) {
       books.get(args[1]).backfill_attempted_at = args[0];
     } else if (sql.startsWith("INSERT OR IGNORE INTO quotes")) {
@@ -889,4 +894,256 @@ test("real SQLite executes the backfill rotation query and batched writes cleanl
   }
   assert.equal(raw.prepare("SELECT backfill_before FROM quote_books WHERE guild_id = 'b'").get().backfill_before, "done");
   assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM quotes WHERE guild_id = 'b'").get().n, 9);
+});
+
+test("background Quote Book sync and backfill charge the owning server's daily AI cap", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id, backfill_before) VALUES ('g1', 'q1', '10', '500')").run();
+
+  let aiCalls = 0;
+  mock([
+    ["/channels/q1/messages?limit=100", (url) => {
+      if (url.includes("before=")) return [msg("450", "jo said something funny")];
+      return [msg("11", "sunny said something funny")];
+    }],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => {
+      aiCalls++;
+      return { content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [] } }] };
+    }],
+  ]);
+
+  const env = { DB: db, AI_DAILY_LIMIT_PER_SERVER: "1", AI_DAILY_LIMIT_TOTAL: "100" };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+
+  await syncQuoteBook(env, book());
+  assert.equal(aiCalls, 1);
+  const afterSync = Object.fromEntries(db.sqlite.prepare("SELECT scope, count FROM ai_usage").all().map((r) => [r.scope, r.count]));
+  assert.equal(afterSync["guild:g1"], 1, "sync charges guild:g1");
+  assert.equal(afterSync.total, 1);
+
+  // Server cap (1) is now full, so backfill stops without making an Anthropic call or counting a try.
+  await backfillQuoteBook(env, book());
+  assert.equal(aiCalls, 1, "backfill stopped at server cap");
+  assert.equal(book().backfill_before, "500", "cursor stayed in place");
+  assert.equal(book().backfill_tries, 0, "AiLimitError does not count as a retry");
+});
+
+test("backfill is capped at BACKFILL_BUDGET_SHARE of AI_DAILY_LIMIT_TOTAL and stops the slice early", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, backfill_before) VALUES ('g1', 'q1', '500')").run();
+
+  // 200 chatty messages = 5 AI batches of 40. With total=10 and share=0.25, backfill gets floor(2.5) = 2 calls/day.
+  const chatter = (url) => channelOf(499)(url).map((m) => ({ ...m, content: "just chatting" }));
+  let aiCalls = 0;
+  mock([
+    ["/channels/q1/messages", chatter],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => {
+      aiCalls++;
+      return { content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [] } }] };
+    }],
+  ]);
+
+  const env = { DB: db, AI_DAILY_LIMIT_PER_SERVER: "100", AI_DAILY_LIMIT_TOTAL: "10" };
+  const expectedCap = Math.floor(10 * BACKFILL_BUDGET_SHARE);
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+
+  await backfillQuoteBook(env, book());
+  assert.equal(aiCalls, expectedCap, "stops after backfill's share of the daily total");
+  assert.equal(book().backfill_before, "420", "cursor advances past the 80 messages in the 2 completed batches");
+  assert.equal(book().backfill_tries, 0, "hitting the budget does not consume retry attempts");
+
+  const counts = Object.fromEntries(db.sqlite.prepare("SELECT scope, count FROM ai_usage").all().map((r) => [r.scope, r.count]));
+  assert.equal(counts.quotes_backfill, expectedCap);
+  assert.equal(counts["guild:g1"], expectedCap);
+  assert.equal(counts.total, expectedCap);
+
+  // A second run on the same day makes 0 additional Anthropic calls and leaves cursor and tries unchanged.
+  await backfillQuoteBook(env, book());
+  assert.equal(aiCalls, expectedCap);
+  assert.equal(book().backfill_before, "420");
+  assert.equal(book().backfill_tries, 0);
+
+  // After a daily reset, the next run resumes from 420 instead of rechecking 499..420.
+  db.sqlite.prepare("DELETE FROM ai_usage").run();
+  await backfillQuoteBook(env, book());
+  assert.equal(aiCalls, expectedCap * 2);
+  assert.equal(book().backfill_before, "340", "advances another 80 messages past 419..340");
+});
+
+test("sync advances past completed AI batches when hitting the server cap mid-page", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id) VALUES ('g1', 'q1', '0')").run();
+
+  // 80 chatty messages (newest-first, IDs 80..1) = 2 AI batches of 40. Server cap = 1.
+  const page = Array.from({ length: 80 }, (_, i) => msg(String(80 - i), "just chatting"));
+  let aiCalls = 0;
+  mock([
+    ["/channels/q1/messages?limit=100", () => page],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => {
+      aiCalls++;
+      return { content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [] } }] };
+    }],
+  ]);
+
+  const env = { DB: db, AI_DAILY_LIMIT_PER_SERVER: "1", AI_DAILY_LIMIT_TOTAL: "100" };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+
+  await syncQuoteBook(env, book());
+  assert.equal(aiCalls, 1);
+  assert.equal(book().last_message_id, "40", "advanced past the oldest 40 messages (1..40)");
+  assert.equal(book().sync_tries, 0);
+
+  // Next day: completes the remaining 40 messages (41..80) without rechecking 1..40.
+  db.sqlite.prepare("DELETE FROM ai_usage").run();
+  await syncQuoteBook(env, book());
+  assert.equal(aiCalls, 2);
+  assert.equal(book().last_message_id, "80");
+});
+
+test("backfill skips a slice after 3 AI failures, keeps pattern matches, and advances the cursor", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, backfill_before) VALUES ('g1', 'q1', '500')").run();
+
+  const slice = [
+    msg("499", '"clean quote" - Sunny'),
+    msg("498", "messy message that always fails AI"),
+  ];
+  mock([
+    ["/channels/q1/messages", () => slice],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => new Response("overloaded", { status: 529 })],
+  ]);
+
+  const env = { DB: db };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    await backfillQuoteBook(env, book());
+    assert.equal(book().backfill_before, "500");
+    assert.equal(book().backfill_tries, 1);
+
+    await backfillQuoteBook(env, book());
+    assert.equal(book().backfill_before, "500");
+    assert.equal(book().backfill_tries, 2);
+
+    await backfillQuoteBook(env, book());
+    assert.equal(book().backfill_before, "done", "3rd failure skips the failing batch and advances the cursor");
+    assert.equal(book().backfill_tries, 0, "tries reset after advancing");
+  } finally {
+    console.warn = realWarn;
+  }
+  assert.equal(db.sqlite.prepare("SELECT text FROM quotes WHERE message_id = '499'").get()?.text, "clean quote");
+});
+
+test("sync skips a failing batch after 3 AI failures, keeps pattern matches, and advances the cursor", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id) VALUES ('g1', 'q1', '10')").run();
+
+  const recent = [
+    msg("13", '"clean one" - Sunny'),
+    msg("12", "messy message that always fails AI"),
+    msg("11", '"another clean" - Jo'),
+  ];
+  mock([
+    ["/channels/q1/messages?limit=100", () => recent],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => new Response("overloaded", { status: 529 })],
+  ]);
+
+  const env = { DB: db };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    await syncQuoteBook(env, book());
+    assert.equal(book().last_message_id, "11", "rewound before failing msg 12");
+    assert.equal(book().sync_tries, 1);
+
+    await syncQuoteBook(env, book());
+    assert.equal(book().last_message_id, "11");
+    assert.equal(book().sync_tries, 2);
+
+    await syncQuoteBook(env, book());
+    assert.equal(book().last_message_id, "13", "3rd failure skips msg 12 and advances cursor to newest");
+    assert.equal(book().sync_tries, 0, "tries reset after advancing");
+  } finally {
+    console.warn = realWarn;
+  }
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM quotes WHERE guild_id = 'g1'").get().n, 2, "pattern matches saved");
+});
+
+test("a failing AI batch before a later batch hits the cap still counts toward the 3-try limit", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id, backfill_before) VALUES ('g1', 'q1', '0', '500')").run();
+
+  // 80 chatty messages = 2 AI batches of 40. Cap of 1 means batch 0 calls Anthropic (529) and batch 1 hits AiLimitError.
+  const backfillPage = Array.from({ length: 80 }, (_, i) => msg(String(499 - i), "just chatting"));
+  const syncPage = Array.from({ length: 80 }, (_, i) => msg(String(80 - i), "just chatting"));
+  mock([
+    ["/channels/q1/messages?limit=100&before=", () => backfillPage],
+    ["/channels/q1/messages?limit=100", () => syncPage],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => new Response("overloaded", { status: 529 })],
+  ]);
+
+  const env = { DB: db, AI_DAILY_LIMIT_PER_SERVER: "1", AI_DAILY_LIMIT_TOTAL: "4" };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    // Backfill: 3 days where batch 0 fails with 529 and batch 1 hits the daily cap.
+    for (let day = 1; day <= 3; day++) {
+      if (day > 1) db.sqlite.prepare("DELETE FROM ai_usage").run();
+      await backfillQuoteBook(env, book());
+      if (day < 3) assert.equal(book().backfill_tries, day);
+    }
+    assert.equal(book().backfill_before, "done", "backfill gave up after 3 failed attempts despite later quota stop");
+    assert.equal(book().backfill_tries, 0);
+
+    // Sync: 3 days where batch 0 fails with 529 and batch 1 hits the server cap.
+    for (let day = 1; day <= 3; day++) {
+      db.sqlite.prepare("DELETE FROM ai_usage").run();
+      await syncQuoteBook(env, book());
+      if (day < 3) assert.equal(book().sync_tries, day);
+    }
+    assert.equal(book().last_message_id, "80", "sync gave up after 3 failed attempts despite later quota stop");
+    assert.equal(book().sync_tries, 0);
+  } finally {
+    console.warn = realWarn;
+  }
+});
+
+test("backfill does not advance cursor past unsaved quotes if save fails on a quota-limited slice", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id, backfill_before) VALUES ('g1', 'q1', '500', '500')").run();
+
+  const page = Array.from({ length: 80 }, (_, i) => msg(String(499 - i), "just chatting"));
+  mock([
+    ["/channels/q1/messages?limit=100&before=", () => page],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => ({ content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [{ index: 0, speaker: "Sunny", text: "hi" }] } }] })],
+  ]);
+
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    batch: async () => {
+      throw new Error("D1 write failed");
+    },
+  };
+  const env = { DB: failingDb, AI_DAILY_LIMIT_PER_SERVER: "100", AI_DAILY_LIMIT_TOTAL: "4" };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+
+  await assert.rejects(() => backfillQuoteBook(env, book()), /D1 write failed/);
+  assert.equal(book().backfill_before, "500", "cursor stays at 500 when saving found quotes fails");
 });

@@ -49,10 +49,12 @@ function limitOf(value, fallback) {
 
 const today = () => new Date().toISOString().slice(0, 10);
 
+export const totalDailyLimit = (env) => limitOf(env.AI_DAILY_LIMIT_TOTAL, DEFAULT_LIMITS.total);
+
 /** Who an AI request counts against, narrowest first. */
 export function usageScopes(env) {
   const scopes = [];
-  const { userId, guildId } = env.aiUsage ?? {};
+  const { userId, guildId, extra } = env.aiUsage ?? {};
   if (userId) {
     const limit = limitOf(env.AI_DAILY_LIMIT_PER_USER, DEFAULT_LIMITS.user);
     scopes.push({ scope: `user:${userId}`, limit, message: `You've reached today's limit of ${limit} AI requests. It resets at midnight UTC.` });
@@ -61,7 +63,8 @@ export function usageScopes(env) {
     const limit = limitOf(env.AI_DAILY_LIMIT_PER_SERVER, DEFAULT_LIMITS.server);
     scopes.push({ scope: `guild:${guildId}`, limit, message: `This server has reached today's limit of ${limit} AI requests. It resets at midnight UTC.` });
   }
-  const limit = limitOf(env.AI_DAILY_LIMIT_TOTAL, DEFAULT_LIMITS.total);
+  if (extra) scopes.push(...extra);
+  const limit = totalDailyLimit(env);
   scopes.push({ scope: "total", limit, message: "I've used up today's AI budget. Try again tomorrow." });
   return scopes;
 }
