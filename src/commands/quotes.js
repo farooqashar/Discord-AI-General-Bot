@@ -210,11 +210,13 @@ export async function extractQuotes(env, messages, { sequential = false } = {}) 
   for (let i = 0; i < leftovers.length; i += AI_BATCH) batches.push(leftovers.slice(i, i + AI_BATCH));
   const failed = [];
   let limited = false;
+  let succeeded = 0;
   let results = [];
   if (sequential) {
     for (let i = 0; i < batches.length; i++) {
       try {
         results.push(await aiQuotes(env, batches[i]));
+        succeeded++;
       } catch (err) {
         if (err instanceof AiLimitError) {
           limited = true;
@@ -228,16 +230,18 @@ export async function extractQuotes(env, messages, { sequential = false } = {}) 
   } else {
     results = await Promise.all(
       batches.map((b) =>
-        aiQuotes(env, b).catch((err) => {
-          if (err instanceof AiLimitError) limited = true;
-          else console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
-          failed.push(...b);
-          return [];
-        }),
+        aiQuotes(env, b)
+          .then((r) => (succeeded++, r))
+          .catch((err) => {
+            if (err instanceof AiLimitError) limited = true;
+            else console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
+            failed.push(...b);
+            return [];
+          }),
       ),
     );
   }
-  return { found: [...found, ...results.flat()], failed, limited };
+  return { found: [...found, ...results.flat()], failed, limited, succeeded };
 }
 
 async function saveQuotes(env, guildId, channelId, found) {
@@ -295,7 +299,9 @@ export async function syncQuoteBook(env, book) {
     env.DB.prepare("UPDATE quote_books SET last_message_id = ?, sync_tries = ? WHERE guild_id = ?").bind(id, tries, book.guild_id).run();
   await setCursor(newestId(recent), 0);
 
-  const fresh = recent.filter((m) => BigInt(m.id) > BigInt(last));
+  const fresh = recent
+    .filter((m) => BigInt(m.id) > BigInt(last))
+    .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
   const callEnv = { ...env, aiUsage: { ...env.aiUsage, guildId: book.guild_id } };
   let found;
   try {
@@ -305,7 +311,7 @@ export async function syncQuoteBook(env, book) {
     if (failed.length) {
       const failCursor = String(BigInt(oldestId(failed)) - 1n);
       if (limited) {
-        await setCursor(failCursor, book.sync_tries ?? 0);
+        await setCursor(failCursor, before === failCursor ? (book.sync_tries ?? 0) : 0);
       } else {
         const tries = (before === failCursor ? (book.sync_tries ?? 0) : 0) + 1;
         if (tries < MAX_AI_TRIES) {
@@ -371,12 +377,15 @@ export async function backfillQuoteBook(env, book) {
       extra: [{ scope: "quotes_backfill", limit: backfillLimit, message: "Quote Book history import reached today's budget." }],
     },
   };
-  const { found, failed, limited } = await extractQuotes(callEnv, messages, { sequential: true });
+  const { found, failed, limited, succeeded } = await extractQuotes(callEnv, messages, { sequential: true });
   const lockedStart = book.backfill_before ?? initialBefore ?? String(BigInt(newestId(messages)) + 1n);
 
   if (failed.length) {
     if (limited) {
-      if (!book.backfill_before) await setBackfill(env, book.guild_id, lockedStart, book.backfill_tries ?? 0);
+      const resumeBefore = String(BigInt(newestId(failed)) + 1n);
+      const advanced = succeeded > 0 && BigInt(resumeBefore) < BigInt(lockedStart);
+      const nextBefore = advanced ? resumeBefore : lockedStart;
+      if (advanced || !book.backfill_before) await setBackfill(env, book.guild_id, nextBefore, advanced ? 0 : (book.backfill_tries ?? 0));
       await saveQuotes(env, book.guild_id, book.channel_id, found);
       return found.length;
     }
