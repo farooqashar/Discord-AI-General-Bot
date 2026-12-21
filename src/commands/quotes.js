@@ -210,6 +210,7 @@ export async function extractQuotes(env, messages, { sequential = false } = {}) 
   for (let i = 0; i < leftovers.length; i += AI_BATCH) batches.push(leftovers.slice(i, i + AI_BATCH));
   const failed = [];
   let limited = false;
+  let errored = false;
   let succeeded = 0;
   let results = [];
   if (sequential) {
@@ -223,6 +224,7 @@ export async function extractQuotes(env, messages, { sequential = false } = {}) 
           failed.push(...batches.slice(i).flat());
           break;
         }
+        errored = true;
         console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
         failed.push(...batches[i]);
       }
@@ -234,14 +236,17 @@ export async function extractQuotes(env, messages, { sequential = false } = {}) 
           .then((r) => (succeeded++, r))
           .catch((err) => {
             if (err instanceof AiLimitError) limited = true;
-            else console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
+            else {
+              errored = true;
+              console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
+            }
             failed.push(...b);
             return [];
           }),
       ),
     );
   }
-  return { found: [...found, ...results.flat()], failed, limited, succeeded };
+  return { found: [...found, ...results.flat()], failed, limited, errored, succeeded };
 }
 
 async function saveQuotes(env, guildId, channelId, found) {
@@ -305,12 +310,12 @@ export async function syncQuoteBook(env, book) {
   const callEnv = { ...env, aiUsage: { ...env.aiUsage, guildId: book.guild_id } };
   let found;
   try {
-    let failed, limited;
-    ({ found, failed, limited } = await extractQuotes(callEnv, fresh, { sequential: true }));
+    let failed, limited, errored;
+    ({ found, failed, limited, errored } = await extractQuotes(callEnv, fresh, { sequential: true }));
     await saveQuotes(env, book.guild_id, book.channel_id, found);
     if (failed.length) {
       const failCursor = String(BigInt(oldestId(failed)) - 1n);
-      if (limited) {
+      if (limited && !errored) {
         await setCursor(failCursor, before === failCursor ? (book.sync_tries ?? 0) : 0);
       } else {
         const tries = (before === failCursor ? (book.sync_tries ?? 0) : 0) + 1;
@@ -377,11 +382,11 @@ export async function backfillQuoteBook(env, book) {
       extra: [{ scope: "quotes_backfill", limit: backfillLimit, message: "Quote Book history import reached today's budget." }],
     },
   };
-  const { found, failed, limited, succeeded } = await extractQuotes(callEnv, messages, { sequential: true });
+  const { found, failed, limited, errored, succeeded } = await extractQuotes(callEnv, messages, { sequential: true });
   const lockedStart = book.backfill_before ?? initialBefore ?? String(BigInt(newestId(messages)) + 1n);
 
   if (failed.length) {
-    if (limited) {
+    if (limited && !errored) {
       const resumeBefore = String(BigInt(newestId(failed)) + 1n);
       const advanced = succeeded > 0 && BigInt(resumeBefore) < BigInt(lockedStart);
       const nextBefore = advanced ? resumeBefore : lockedStart;

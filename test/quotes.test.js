@@ -1080,3 +1080,45 @@ test("sync skips a failing batch after 3 AI failures, keeps pattern matches, and
   }
   assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM quotes WHERE guild_id = 'g1'").get().n, 2, "pattern matches saved");
 });
+
+test("a failing AI batch before a later batch hits the cap still counts toward the 3-try limit", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id, backfill_before) VALUES ('g1', 'q1', '0', '500')").run();
+
+  // 80 chatty messages = 2 AI batches of 40. Cap of 1 means batch 0 calls Anthropic (529) and batch 1 hits AiLimitError.
+  const backfillPage = Array.from({ length: 80 }, (_, i) => msg(String(499 - i), "just chatting"));
+  const syncPage = Array.from({ length: 80 }, (_, i) => msg(String(80 - i), "just chatting"));
+  mock([
+    ["/channels/q1/messages?limit=100&before=", () => backfillPage],
+    ["/channels/q1/messages?limit=100", () => syncPage],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => new Response("overloaded", { status: 529 })],
+  ]);
+
+  const env = { DB: db, AI_DAILY_LIMIT_PER_SERVER: "1", AI_DAILY_LIMIT_TOTAL: "4" };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    // Backfill: 3 days where batch 0 fails with 529 and batch 1 hits the daily cap.
+    for (let day = 1; day <= 3; day++) {
+      if (day > 1) db.sqlite.prepare("DELETE FROM ai_usage").run();
+      await backfillQuoteBook(env, book());
+      if (day < 3) assert.equal(book().backfill_tries, day);
+    }
+    assert.equal(book().backfill_before, "done", "backfill gave up after 3 failed attempts despite later quota stop");
+    assert.equal(book().backfill_tries, 0);
+
+    // Sync: 3 days where batch 0 fails with 529 and batch 1 hits the server cap.
+    for (let day = 1; day <= 3; day++) {
+      db.sqlite.prepare("DELETE FROM ai_usage").run();
+      await syncQuoteBook(env, book());
+      if (day < 3) assert.equal(book().sync_tries, day);
+    }
+    assert.equal(book().last_message_id, "80", "sync gave up after 3 failed attempts despite later quota stop");
+    assert.equal(book().sync_tries, 0);
+  } finally {
+    console.warn = realWarn;
+  }
+});
