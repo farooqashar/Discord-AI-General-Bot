@@ -19,5 +19,13 @@ export function sqliteD1() {
     all: async () => ({ results: sqlite.prepare(sql).all(...args) }),
     first: async () => sqlite.prepare(sql).get(...args) ?? null,
   });
-  return { sqlite, prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }) };
+  return {
+    sqlite,
+    prepare: (sql) => ({ ...stmt(sql), bind: (...args) => stmt(sql, args) }),
+    batch: async (stmts) => {
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
+  };
 }

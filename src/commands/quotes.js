@@ -19,6 +19,7 @@ import {
   getSubcommand,
 } from "../discord.js";
 import { channelIsPublic } from "./stats.js";
+import { AiLimitError, totalDailyLimit } from "../usage.js";
 
 const BACKFILL_MESSAGES = 500;
 // Older history is imported a bit at a time on the 5-minute runs, so a big
@@ -26,6 +27,10 @@ const BACKFILL_MESSAGES = 500;
 // plus at most 5 AI checks.
 const BACKFILL_STEP = 200;
 const BACKFILL_DONE = "done";
+// History import gets at most this share of the daily total AI budget so
+// interactive commands and @mentions always keep headroom.
+export const BACKFILL_BUDGET_SHARE = 0.25;
+const MAX_AI_TRIES = 3;
 const AI_BATCH = 40;
 const DB_BATCH = 100;
 
@@ -62,6 +67,8 @@ export async function ensureQuoteTables(env) {
   // "done" once it reaches the start of the channel, NULL if it never ran.
   await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN backfill_before TEXT").run().catch(() => {});
   await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN backfill_attempted_at INTEGER").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN backfill_tries INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE quote_books ADD COLUMN sync_tries INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
 }
 
 const OPEN = `"“„«`;
@@ -188,8 +195,9 @@ async function aiQuotes(env, messages) {
 /**
  * Find the quotes among some messages: patterns first, the AI for the rest.
  * `failed` lists the messages whose AI check failed, so a later sync can retry them.
+ * `limited` is true when a daily AI cap stopped the check.
  */
-export async function extractQuotes(env, messages) {
+export async function extractQuotes(env, messages, { sequential = false } = {}) {
   const candidates = messages.filter((m) => !m.author?.bot && m.content?.trim() && !m.content.trim().startsWith("/"));
   const found = [];
   const leftovers = [];
@@ -201,16 +209,35 @@ export async function extractQuotes(env, messages) {
   const batches = [];
   for (let i = 0; i < leftovers.length; i += AI_BATCH) batches.push(leftovers.slice(i, i + AI_BATCH));
   const failed = [];
-  const results = await Promise.all(
-    batches.map((b) =>
-      aiQuotes(env, b).catch((err) => {
+  let limited = false;
+  let results = [];
+  if (sequential) {
+    for (let i = 0; i < batches.length; i++) {
+      try {
+        results.push(await aiQuotes(env, batches[i]));
+      } catch (err) {
+        if (err instanceof AiLimitError) {
+          limited = true;
+          failed.push(...batches.slice(i).flat());
+          break;
+        }
         console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
-        failed.push(...b);
-        return [];
-      }),
-    ),
-  );
-  return { found: [...found, ...results.flat()], failed };
+        failed.push(...batches[i]);
+      }
+    }
+  } else {
+    results = await Promise.all(
+      batches.map((b) =>
+        aiQuotes(env, b).catch((err) => {
+          if (err instanceof AiLimitError) limited = true;
+          else console.warn("Quote AI check failed; keeping pattern matches only:", err.message);
+          failed.push(...b);
+          return [];
+        }),
+      ),
+    );
+  }
+  return { found: [...found, ...results.flat()], failed, limited };
 }
 
 async function saveQuotes(env, guildId, channelId, found) {
@@ -264,19 +291,33 @@ export async function syncQuoteBook(env, book) {
   // Claim before the slow part so overlapping runs don't redo it.
   const before = book.last_message_id ?? null;
   const last = before ?? "0";
-  const setCursor = (id) => env.DB.prepare("UPDATE quote_books SET last_message_id = ? WHERE guild_id = ?").bind(id, book.guild_id).run();
-  await setCursor(newestId(recent));
+  const setCursor = (id, tries = 0) =>
+    env.DB.prepare("UPDATE quote_books SET last_message_id = ?, sync_tries = ? WHERE guild_id = ?").bind(id, tries, book.guild_id).run();
+  await setCursor(newestId(recent), 0);
 
   const fresh = recent.filter((m) => BigInt(m.id) > BigInt(last));
+  const callEnv = { ...env, aiUsage: { ...env.aiUsage, guildId: book.guild_id } };
   let found;
   try {
-    let failed;
-    ({ found, failed } = await extractQuotes(env, fresh));
+    let failed, limited;
+    ({ found, failed, limited } = await extractQuotes(callEnv, fresh, { sequential: true }));
     await saveQuotes(env, book.guild_id, book.channel_id, found);
-    // Hand messages the AI couldn't check back to the next run. Saving is idempotent, so redoing later ones is harmless.
-    if (failed.length) await setCursor(String(BigInt(oldestId(failed)) - 1n));
+    if (failed.length) {
+      const failCursor = String(BigInt(oldestId(failed)) - 1n);
+      if (limited) {
+        await setCursor(failCursor, book.sync_tries ?? 0);
+      } else {
+        const tries = (before === failCursor ? (book.sync_tries ?? 0) : 0) + 1;
+        if (tries < MAX_AI_TRIES) {
+          // Hand messages the AI couldn't check back to the next run. Saving is idempotent, so redoing later ones is harmless.
+          await setCursor(failCursor, tries);
+        } else {
+          console.warn(`Quote Book sync for ${book.guild_id}: giving up on ${failed.length} messages after ${tries} tries`);
+        }
+      }
+    }
   } catch (err) {
-    await setCursor(before).catch(() => {});
+    await setCursor(before, book.sync_tries ?? 0).catch(() => {});
     throw err;
   }
   await fixMentionSpeakers(env, book.guild_id).catch((err) => console.warn(`Couldn't name mentioned speakers in ${book.guild_id}:`, err.message));
@@ -284,8 +325,8 @@ export async function syncQuoteBook(env, book) {
   return { added: found.length };
 }
 
-const setBackfill = (env, guildId, value) =>
-  env.DB.prepare("UPDATE quote_books SET backfill_before = ? WHERE guild_id = ?").bind(value, guildId).run();
+const setBackfill = (env, guildId, value, tries = 0) =>
+  env.DB.prepare("UPDATE quote_books SET backfill_before = ?, backfill_tries = ? WHERE guild_id = ?").bind(value, tries, guildId).run();
 
 /**
  * Import the next older slice of a quotes channel's history, so the Quote Book
@@ -317,21 +358,42 @@ export async function backfillQuoteBook(env, book) {
     before = oldestId(page);
   }
   if (!messages.length) {
-    await setBackfill(env, book.guild_id, BACKFILL_DONE);
+    await setBackfill(env, book.guild_id, BACKFILL_DONE, 0);
     return 0;
   }
 
-  const { found, failed } = await extractQuotes(env, messages);
-  // Lock in the starting cursor before saving anything so a partial/failed first
-  // slice doesn't shift the next retry past newer messages that failed AI check.
-  if (!book.backfill_before && (found.length || failed.length)) {
-    await setBackfill(env, book.guild_id, initialBefore ?? String(BigInt(newestId(messages)) + 1n));
+  const backfillLimit = Math.max(1, Math.floor(totalDailyLimit(env) * BACKFILL_BUDGET_SHARE));
+  const callEnv = {
+    ...env,
+    aiUsage: {
+      ...env.aiUsage,
+      guildId: book.guild_id,
+      extra: [{ scope: "quotes_backfill", limit: backfillLimit, message: "Quote Book history import reached today's budget." }],
+    },
+  };
+  const { found, failed, limited } = await extractQuotes(callEnv, messages, { sequential: true });
+  const lockedStart = book.backfill_before ?? initialBefore ?? String(BigInt(newestId(messages)) + 1n);
+
+  if (failed.length) {
+    if (limited) {
+      if (!book.backfill_before) await setBackfill(env, book.guild_id, lockedStart, book.backfill_tries ?? 0);
+      await saveQuotes(env, book.guild_id, book.channel_id, found);
+      return found.length;
+    }
+    const tries = (book.backfill_tries ?? 0) + 1;
+    if (tries < MAX_AI_TRIES) {
+      // Lock in the starting cursor before saving anything so a partial/failed first
+      // slice doesn't shift the next retry past newer messages that failed AI check.
+      await setBackfill(env, book.guild_id, lockedStart, tries);
+      await saveQuotes(env, book.guild_id, book.channel_id, found);
+      return found.length;
+    }
+    console.warn(`Quote Book history import for ${book.guild_id}: giving up on ${failed.length} messages after ${tries} tries`);
   }
+
   await saveQuotes(env, book.guild_id, book.channel_id, found);
-  // If the AI couldn't check some, leave the cursor so the next run redoes this slice (saving is idempotent).
-  if (failed.length) return found.length;
   await fixMentionSpeakers(env, book.guild_id).catch((err) => console.warn(`Couldn't name mentioned speakers in ${book.guild_id}:`, err.message));
-  await setBackfill(env, book.guild_id, messages.length < BACKFILL_STEP ? BACKFILL_DONE : oldestId(messages));
+  await setBackfill(env, book.guild_id, messages.length < BACKFILL_STEP ? BACKFILL_DONE : oldestId(messages), 0);
   return found.length;
 }
 
@@ -404,7 +466,7 @@ export async function quotes(interaction, env) {
     await env.DB.prepare(
       `INSERT INTO quote_books (guild_id, guild_name, channel_id, last_message_id, created_by) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(guild_id) DO UPDATE SET guild_name = excluded.guild_name, channel_id = excluded.channel_id,
-         last_message_id = excluded.last_message_id, backfill_attempted_at = NULL`,
+         last_message_id = excluded.last_message_id, backfill_attempted_at = NULL, backfill_tries = 0, sync_tries = 0`,
     )
       .bind(guildId, guild.name ?? null, channelId, null, interaction.member?.user?.id ?? null)
       .run();
