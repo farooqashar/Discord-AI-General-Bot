@@ -134,6 +134,15 @@ export async function claimLimitNotice(env, key) {
   return Boolean(meta?.changes);
 }
 
+/** Release today's over-cap notice claim if sending the reply failed. */
+export async function releaseLimitNotice(env, key) {
+  if (!env.DB) return;
+  await ensureTable(env.DB);
+  await env.DB.prepare("DELETE FROM ai_usage WHERE day = ? AND scope = ?")
+    .bind(today(), `notice:${key}`)
+    .run();
+}
+
 /** Is the bot allowed to work here? Set ALLOWED_GUILD_IDS to limit it to your own servers. */
 export function guildAllowed(env, guildId) {
   const allowed = String(env.ALLOWED_GUILD_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);

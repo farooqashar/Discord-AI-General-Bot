@@ -272,3 +272,38 @@ test("non-limit errors during @mention replies are still logged without replying
   assert.equal(calls.filter((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST").length, 0);
   assert.equal(errors.length, 1);
 });
+
+test("a failed over-cap notice delivery releases the daily claim so a later mention can still notify", async () => {
+  const db = sqliteD1();
+  db.sqlite.exec(`CREATE TABLE watched_channels (channel_id TEXT PRIMARY KEY, guild_id TEXT, last_seen_id TEXT, added_by TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()))`);
+  db.sqlite.prepare("INSERT INTO watched_channels (channel_id, guild_id, last_seen_id) VALUES ('c1', 'g1', '100')").run();
+  // Pre-fill user cap so both mentions are over cap.
+  db.sqlite.exec(`CREATE TABLE ai_usage (day TEXT NOT NULL, scope TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, scope))`);
+  db.sqlite.prepare("INSERT INTO ai_usage (day, scope, count) VALUES (?, 'user:u1', 1)").run(new Date().toISOString().slice(0, 10));
+
+  let failPost = true;
+  let batch = [msg("101", `<@${BOT}> first`, { mentions: [{ id: BOT }] })];
+  const calls = mock([
+    ["messages?limit=50&after=", () => batch],
+    ["/channels/c1/messages", (_u, init) => {
+      if (init.method === "POST" && failPost) return new Response("Forbidden", { status: 403 });
+      return Response.json({ id: "sent" });
+    }],
+  ]);
+
+  const env = { DB: db, DISCORD_APP_ID: BOT, AI_DAILY_LIMIT_PER_USER: "1" };
+  const realError = console.error;
+  console.error = () => {};
+  try {
+    await pollMentions(env);
+    failPost = false;
+    batch = [msg("102", `<@${BOT}> second`, { mentions: [{ id: BOT }] })];
+    await pollMentions(env);
+  } finally {
+    console.error = realError;
+  }
+
+  const posts = calls.filter((c) => c.url.endsWith("/channels/c1/messages") && c.method === "POST");
+  assert.equal(posts.length, 2, "retried notice on the second mention after the first send failed");
+  assert.deepEqual(posts[1].body.message_reference, { message_id: "102", fail_if_not_exists: false });
+});

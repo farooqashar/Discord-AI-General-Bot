@@ -17,7 +17,7 @@ import {
   splitMessage,
 } from "../discord.js";
 import { formatContext } from "./ask.js";
-import { AiLimitError, checkAiLimit, claimLimitNotice, guildAllowed } from "../usage.js";
+import { AiLimitError, checkAiLimit, claimLimitNotice, guildAllowed, releaseLimitNotice } from "../usage.js";
 
 
 // Keeps a burst of mentions from running up the bill or spamming the channel.
@@ -159,7 +159,10 @@ export async function pollMentions(env) {
                 content: `⚠️ ${err.message}`,
                 message_reference: { message_id: message.id, fail_if_not_exists: false },
                 allowed_mentions: { parse: [], replied_user: true },
-              }).catch((e) => console.error(`Couldn't send limit notice in ${channelId}:`, e));
+              }).catch(async (e) => {
+                console.error(`Couldn't send limit notice in ${channelId}:`, e);
+                await releaseLimitNotice(callEnv, noticeKey).catch(() => {});
+              });
             }
             return;
           }
