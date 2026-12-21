@@ -1122,3 +1122,28 @@ test("a failing AI batch before a later batch hits the cap still counts toward t
     console.warn = realWarn;
   }
 });
+
+test("backfill does not advance cursor past unsaved quotes if save fails on a quota-limited slice", async () => {
+  const db = sqliteD1();
+  await ensureQuoteTables({ DB: db });
+  db.sqlite.prepare("INSERT INTO quote_books (guild_id, channel_id, last_message_id, backfill_before) VALUES ('g1', 'q1', '500', '500')").run();
+
+  const page = Array.from({ length: 80 }, (_, i) => msg(String(499 - i), "just chatting"));
+  mock([
+    ["/channels/q1/messages?limit=100&before=", () => page],
+    ...publicChannel("g1", "q1"),
+    ["anthropic", () => ({ content: [{ type: "tool_use", name: "save_quotes", input: { quotes: [{ index: 0, speaker: "Sunny", text: "hi" }] } }] })],
+  ]);
+
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    batch: async () => {
+      throw new Error("D1 write failed");
+    },
+  };
+  const env = { DB: failingDb, AI_DAILY_LIMIT_PER_SERVER: "100", AI_DAILY_LIMIT_TOTAL: "4" };
+  const book = () => db.sqlite.prepare("SELECT * FROM quote_books WHERE guild_id = 'g1'").get();
+
+  await assert.rejects(() => backfillQuoteBook(env, book()), /D1 write failed/);
+  assert.equal(book().backfill_before, "500", "cursor stays at 500 when saving found quotes fails");
+});

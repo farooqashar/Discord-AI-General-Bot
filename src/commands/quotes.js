@@ -387,11 +387,12 @@ export async function backfillQuoteBook(env, book) {
 
   if (failed.length) {
     if (limited && !errored) {
-      const resumeBefore = String(BigInt(newestId(failed)) + 1n);
-      const advanced = succeeded > 0 && BigInt(resumeBefore) < BigInt(lockedStart);
-      const nextBefore = advanced ? resumeBefore : lockedStart;
-      if (advanced || !book.backfill_before) await setBackfill(env, book.guild_id, nextBefore, advanced ? 0 : (book.backfill_tries ?? 0));
+      if (!book.backfill_before) await setBackfill(env, book.guild_id, lockedStart, book.backfill_tries ?? 0);
       await saveQuotes(env, book.guild_id, book.channel_id, found);
+      const resumeBefore = String(BigInt(newestId(failed)) + 1n);
+      if (succeeded > 0 && BigInt(resumeBefore) < BigInt(lockedStart)) {
+        await setBackfill(env, book.guild_id, resumeBefore, 0);
+      }
       return found.length;
     }
     const tries = (book.backfill_tries ?? 0) + 1;
