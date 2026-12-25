@@ -18,6 +18,7 @@ import { event } from "./commands/event.js";
 import { food } from "./commands/food.js";
 import { listen, pollMentions } from "./commands/listen.js";
 import { postDueReminders, remind, reminders } from "./commands/remind.js";
+import { requestFeature } from "./commands/request-feature.js";
 import { research } from "./commands/research.js";
 import { roast } from "./commands/roast.js";
 import { channelIsPublic, stats } from "./commands/stats.js";
@@ -68,6 +69,7 @@ export const HANDLERS = {
   reminders,
   quotes,
   roast,
+  "request-feature": requestFeature,
 };
 
 function friendlyError(err) {
@@ -124,6 +126,7 @@ export async function replyFlags(interaction, env) {
   if (interaction.data.name === "catchup" && getOption(interaction, "public") !== true) return EPHEMERAL;
   // A reminder's text can come from a private channel.
   if (interaction.data.name === "reminders") return EPHEMERAL;
+  if (interaction.data.name === "request-feature") return EPHEMERAL;
   if (!READS_OTHER_CHANNELS.has(interaction.data.name)) return undefined;
   const channelId = getOption(interaction, "channel");
   if (!channelId || channelId === interaction.channel_id) return undefined;
