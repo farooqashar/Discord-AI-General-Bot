@@ -232,7 +232,7 @@ export async function channelIsPublic(env, guildId, channelId) {
  * Messages from every channel `member` can read (or, with no member, every
  * public channel), busiest-recently first, within the request budget.
  */
-export async function fetchServerMessages(env, { guildId, member, since }) {
+export async function fetchServerMessages(env, { guildId, member, since, until }) {
   const [guild, channels] = await Promise.all([
     discordApi(env, `/guilds/${guildId}`),
     discordApi(env, `/guilds/${guildId}/channels`),
@@ -259,9 +259,13 @@ export async function fetchServerMessages(env, { guildId, member, since }) {
       stoppedEarly = true;
       break;
     }
-    let before;
+    let before = until ? String((BigInt(until.getTime()) - DISCORD_EPOCH) << 22n) : undefined;
     try {
-      while (!outOfBudget()) {
+      for (;;) {
+        if (outOfBudget()) {
+          stoppedEarly = true;
+          break;
+        }
         pages++;
         const page = await discordApi(
           env,

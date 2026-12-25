@@ -255,6 +255,14 @@ const DEFINITIONS = [
     ],
   },
   {
+    name: "yearly-wrapped",
+    description: "Post a yearly recap of the server's public channels",
+    options: [
+      { type: 7, name: "channel", description: "Where to post it (defaults to this one)", channel_types: [0, 5] },
+      { type: 4, name: "year", description: "Calendar year in UTC (defaults to the last 365 days)", min_value: 2015, max_value: 2100 },
+    ],
+  },
+  {
     name: "auto-pin",
     description: "Each day, pin messages in a channel that match a description",
     options: [

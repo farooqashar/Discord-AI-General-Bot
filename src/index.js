@@ -27,6 +27,7 @@ import { trivia } from "./commands/trivia.js";
 import { vibeCheck } from "./commands/vibe-check.js";
 import { weather } from "./commands/weather.js";
 import { postDueWrapped, wrapped } from "./commands/wrapped.js";
+import { yearlyWrapped } from "./commands/yearly-wrapped.js";
 import {
   EPHEMERAL,
   InteractionType,
@@ -59,6 +60,7 @@ export const HANDLERS = {
   stats,
   digest,
   wrapped,
+  "yearly-wrapped": yearlyWrapped,
   "auto-pin": autoPin,
   catchup,
   birthday,
