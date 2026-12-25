@@ -74,7 +74,7 @@ test("a configured owner sends the issue to the configured repo and gets a priva
   assert.equal(calls.length, 2);
   assert.equal(github.url, "https://api.github.com/repos/example-org/example.bot/issues");
   assert.equal(github.method, "POST");
-  assert.equal(github.redirect, "error");
+  assert.equal(github.redirect, "manual");
   assert.deepEqual(github.headers, {
     Authorization: "Bearer fake-github-token",
     Accept: "application/vnd.github+json",
@@ -114,6 +114,12 @@ test("a network error does not expose request credentials or retry the issue cre
   const calls = mockFetch(t, () => { throw new Error("private transport detail"); });
   await assert.rejects(requestFeature(interaction(), env),
     (err) => err instanceof UserFacingError && err.message === "Couldn't reach GitHub to confirm the request. Check the issue list before trying again.");
+  assert.equal(calls.length, 1);
+});
+
+test("a GitHub redirect is rejected without making a second request", async (t) => {
+  const calls = mockFetch(t, () => Response.redirect("https://example.com/issues", 302));
+  await assert.rejects(requestFeature(interaction(), env), /GitHub returned HTTP 302/);
   assert.equal(calls.length, 1);
 });
 

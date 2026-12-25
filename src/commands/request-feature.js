@@ -38,7 +38,7 @@ export async function requestFeature(interaction, env) {
         "X-GitHub-Api-Version": "2022-11-28",
       },
       body: JSON.stringify({ title, body }),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     });
   } catch {
