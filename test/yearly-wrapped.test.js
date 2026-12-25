@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildYearlyWrapped, yearlyWrapped } from "../src/commands/yearly-wrapped.js";
+import { buildYearlyWrapped, postDueYearlyWrapped, yearlyWrapped } from "../src/commands/yearly-wrapped.js";
+import { runScheduledPosts } from "../src/index.js";
+import { sqliteD1 } from "./fake-d1.js";
 
 const READ = String((1n << 10n) | (1n << 16n));
 const MANAGE = String(1n << 4n);
@@ -23,7 +25,7 @@ const interaction = (options = [], permissions = "0") => ({
   data: { name: "yearly-wrapped", options },
 });
 
-function mockServer(t, { general = [], news = [], ai, page } = {}) {
+function mockServer(t, { general = [], news = [], ai, page, post } = {}) {
   const calls = [];
   const now = Date.now();
   const latest = snowAt(now);
@@ -36,9 +38,10 @@ function mockServer(t, { general = [], news = [], ai, page } = {}) {
       if (!ai) assert.fail("Unexpected AI request");
       const response = ai(body);
       return response instanceof Response ? response : Response.json({
-        content: [{ type: "tool_use", name: "yearly_wrapped", input: response }],
+        content: [{ type: "tool_use", name: body.tools[0].name, input: response }],
       });
     }
+    if (method === "POST" && post) return post();
     if (method === "POST" || method === "PATCH") return Response.json({ id: "sent" });
     if (pathname.endsWith("/guilds/g")) return Response.json({ id: "g", roles: [{ id: "g", permissions: READ }] });
     if (pathname.endsWith("/guilds/g/channels")) {
@@ -201,4 +204,107 @@ test("cross-channel posts without Manage Channels and DMs are rejected before sc
   await assert.rejects(yearlyWrapped(interaction([{ name: "channel", value: "news" }]), env), /only people who can manage channels/i);
   await assert.rejects(yearlyWrapped({ ...interaction(), guild_id: undefined }, env), /only works inside a server/);
   assert.deepEqual(calls, []);
+});
+
+function scheduleDb(t) {
+  const db = sqliteD1();
+  t.after(() => db.sqlite.close());
+  return db;
+}
+
+const schedules = (db) => db.sqlite.prepare(
+  "SELECT channel_id, guild_id, year, send_at, created_by FROM yearly_wrapped_schedules ORDER BY send_at",
+).all().map((row) => ({ ...row }));
+
+test("the when option confirms the scheduled time and replaces a pending recap in the same channel", async (t) => {
+  const db = scheduleDb(t);
+  const sendAt = new Date(Date.now() + 86400000);
+  sendAt.setUTCHours(18, 0, 0, 0);
+  const later = new Date(sendAt.getTime() + 86400000);
+  const first = sendAt.toISOString().slice(0, 10);
+  const laterDate = later.toISOString().slice(0, 10);
+  const calls = mockServer(t, {
+    ai: (body) => {
+      assert.match(body.system, /UTC time zone/);
+      assert.match(body.system, /6:00 PM/);
+      assert.equal(body.tools[0].name, "schedule_yearly_wrapped");
+      return { send_at: body.messages[0].content === first ? sendAt.toISOString() : later.toISOString(), missing_info: null };
+    },
+  });
+  const channel = { name: "channel", value: "news" };
+  const i = interaction([channel, { name: "year", value: 2024 }, { name: "when", value: first }], MANAGE);
+  i.member.user = { id: "manager" };
+  await yearlyWrapped(i, { ...env, DB: db });
+  const expected = Math.floor(sendAt.getTime() / 1000);
+  assert.deepEqual(schedules(db), [{ channel_id: "news", guild_id: "g", year: 2024, send_at: expected, created_by: "manager" }]);
+  const confirmation = calls.find((c) => c.method === "PATCH").body;
+  assert.ok(confirmation.content.includes(`Scheduled Yearly Wrapped for 2024 in <#news> for <t:${expected}:f> (<t:${expected}:R>)`));
+  assert.deepEqual(confirmation.allowed_mentions, { parse: [] });
+
+  await yearlyWrapped(interaction([channel, { name: "when", value: laterDate }], MANAGE), { ...env, DB: db });
+  assert.deepEqual(schedules(db), [{ channel_id: "news", guild_id: "g", year: null, send_at: Math.floor(later.getTime() / 1000), created_by: null }]);
+  assert.deepEqual(calls.map((c) => [c.hostname, c.method]), [
+    ["api.anthropic.com", "POST"], ["discord.com", "PATCH"],
+    ["api.anthropic.com", "POST"], ["discord.com", "PATCH"],
+  ]);
+});
+
+test("scheduling in the current channel still requires Manage Channels", async (t) => {
+  const calls = mockServer(t);
+  await assert.rejects(yearlyWrapped(interaction([{ name: "when", value: "tomorrow at 6pm" }]), env), /only people who can manage channels/i);
+  assert.deepEqual(calls, []);
+});
+
+test("invalid, past, and too-distant schedule times are rejected before saving", async (t) => {
+  const results = {
+    "not a date": { send_at: null, missing_info: "a date" },
+    "yesterday at noon": { send_at: new Date(Date.now() - 86400000).toISOString(), missing_info: null },
+    "in three years": { send_at: new Date(Date.now() + 3 * 365 * 86400000).toISOString(), missing_info: null },
+  };
+  const calls = mockServer(t, { ai: (body) => results[body.messages[0].content] });
+  const schedule = (value) => yearlyWrapped(interaction([{ name: "when", value }], MANAGE), env);
+  await assert.rejects(schedule("not a date"), /couldn't figure out when to post/);
+  await assert.rejects(schedule(" "), /couldn't figure out when to post/);
+  await assert.rejects(schedule("yesterday at noon"), /has already passed/);
+  await assert.rejects(schedule("in three years"), /up to 2 years ahead/);
+  assert.deepEqual(calls.map((c) => c.hostname), Array(3).fill("api.anthropic.com"));
+});
+
+test("cron posts only the earliest due recap per run and leaves future schedules queued", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const now = Date.now();
+  const second = Math.floor(now / 1000);
+  assert.equal(await postDueYearlyWrapped(env, { now }), 0);
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 0);
+  const insert = db.sqlite.prepare("INSERT INTO yearly_wrapped_schedules (channel_id, guild_id, year, send_at) VALUES (?, ?, ?, ?)");
+  insert.run("general", "g", null, second);
+  insert.run("news", "g", 2024, second - 30);
+  insert.run("future", "g", null, second + 600);
+  const calls = mockServer(t);
+  await runScheduledPosts(runtime);
+  assert.deepEqual(schedules(db).map((row) => row.channel_id), ["general", "future"]);
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 1);
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 0);
+  assert.deepEqual(schedules(db).map((row) => row.channel_id), ["future"]);
+  const posts = calls.filter((c) => c.method === "POST");
+  assert.deepEqual(posts.map((c) => c.pathname.split("/").at(-2)), ["news", "general"]);
+  assert.match(posts[0].body.content, /Yearly Wrapped\*\* · 2024/);
+  assert.match(posts[1].body.content, /Yearly Wrapped\*\* · Last 365 days/);
+  assert.deepEqual(posts.map((c) => c.body.allowed_mentions), [{ parse: [] }, { parse: [] }]);
+});
+
+test("a failed scheduled Discord post is logged and does not requeue the recap", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const now = Date.now();
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 0);
+  db.sqlite.prepare("INSERT INTO yearly_wrapped_schedules (channel_id, guild_id, send_at) VALUES (?, ?, ?)").run("news", "g", Math.floor(now / 1000));
+  const log = t.mock.method(console, "error", () => {});
+  const calls = mockServer(t, { post: () => Response.json({ code: 50001 }, { status: 403 }) });
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 1);
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 0);
+  assert.deepEqual(schedules(db), []);
+  assert.equal(calls.filter((c) => c.method === "POST").length, 1);
+  assert.equal(log.mock.calls[0].arguments[0], "Scheduled Yearly Wrapped for news failed:");
 });

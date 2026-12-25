@@ -27,7 +27,7 @@ import { trivia } from "./commands/trivia.js";
 import { vibeCheck } from "./commands/vibe-check.js";
 import { weather } from "./commands/weather.js";
 import { postDueWrapped, wrapped } from "./commands/wrapped.js";
-import { yearlyWrapped } from "./commands/yearly-wrapped.js";
+import { postDueYearlyWrapped, yearlyWrapped } from "./commands/yearly-wrapped.js";
 import {
   EPHEMERAL,
   InteractionType,
@@ -95,6 +95,7 @@ export const SCHEDULED_POSTS_CRON = "*/5 * * * *";
 export async function runScheduledPosts(env) {
   try {
     if (await postDueWrapped(env)) return;
+    if (await postDueYearlyWrapped(env)) return;
     await postDueDigests(env);
     await postDueBirthdays(env);
     await runDueAutoPins(env);

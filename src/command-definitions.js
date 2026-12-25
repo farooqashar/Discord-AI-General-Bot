@@ -260,6 +260,7 @@ const DEFINITIONS = [
     options: [
       { type: 7, name: "channel", description: "Where to post it (defaults to this one)", channel_types: [0, 5] },
       { type: 4, name: "year", description: "Calendar year in UTC (defaults to the last 365 days)", min_value: 2015, max_value: 2100 },
+      { type: 3, name: "when", description: 'Schedule it for later, e.g. "Dec 31 at 6pm" or "Jan 1 12pm" (Eastern)', max_length: 100 },
     ],
   },
   {
