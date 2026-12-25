@@ -60,8 +60,9 @@ test("answers Discord's PING, registers the commands, and rejects unsigned reque
     assert.equal(calls[0].init.headers.Authorization, "Bot bot-token");
     const names = JSON.parse(calls[0].init.body).map((c) => c.name);
     assert.deepEqual(names.slice(0, 5), ["ask", "tldr", "event", "remind", "research"]);
-    assert.equal(names.length, 24);
+    assert.equal(names.length, 25);
     assert.ok(names.includes("yearly-wrapped"));
+    assert.ok(names.includes("request-feature"));
 
     const unsigned = new Request("https://bot.example/", { method: "POST", body: "{}" });
     assert.equal((await worker.fetch(unsigned, env, ctx)).status, 401);

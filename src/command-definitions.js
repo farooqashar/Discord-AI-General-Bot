@@ -439,6 +439,14 @@ const DEFINITIONS = [
       },
     ],
   },
+  {
+    name: "request-feature",
+    description: "File a GitHub feature request for the bot (owner only)",
+    options: [
+      { type: 3, name: "request", description: "What feature or change do you want?", required: true, max_length: 1500 },
+      { type: 3, name: "title", description: "Optional short issue title (otherwise derived from your request)", max_length: 120 },
+    ],
+  },
 ];
 
 // Installed to servers only (not personal DMs), usable in server channels.
