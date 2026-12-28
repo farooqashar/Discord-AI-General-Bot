@@ -211,10 +211,11 @@ test("anyone can set their own birthday; setting others and the channel needs Ma
   assert.match(lastEdit(calls).content, /Birthday wishes will go in <#party> at \*\*9am\*\*/);
 });
 
-test("/birthday list shows upcoming birthdays without pinging", async () => {
+test("/birthday list shows upcoming birthdays without pinging", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-17T15:00:00Z") });
   const db = fakeDb();
-  db.birthdays.set("g:a", { guild_id: "g", user_id: "a", month: 12, day: 25 });
   db.birthdays.set("g:b", { guild_id: "g", user_id: "b", month: 1, day: 1 });
+  db.birthdays.set("g:a", { guild_id: "g", user_id: "a", month: 12, day: 25 });
   const calls = mock([]);
   await birthday(bday("list"), { DB: db, TIMEZONE: "America/New_York" });
   const out = lastEdit(calls);
