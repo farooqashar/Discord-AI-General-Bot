@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildYearlyWrapped, postDueYearlyWrapped, yearlyWrapped } from "../src/commands/yearly-wrapped.js";
+import { buildYearlyWrapped, continueYearlyWrapped, postDueYearlyWrapped, yearlyWrapped } from "../src/commands/yearly-wrapped.js";
 import { monthRanges, rankChannels, samplePlaces } from "../src/commands/yearly-search.js";
 import { runScheduledPosts } from "../src/index.js";
 import { sqliteD1 } from "./fake-d1.js";
@@ -260,7 +260,7 @@ test("a server too big to read gets whole-year totals from search and quotes fro
   assert.match(content, /Busiest channels:\*\* <#general> \(8,400\), <#news> \(3,600\)/);
   assert.match(content, /By month:\*\* Jan: 1,000 · Feb: 1,000 · .* · Dec: 1,000/);
   assert.match(content, /Most reacted in the sample:\*\* "middle of 1\d"/);
-  assert.match(content, /come from a sample of 311 messages/);
+  assert.match(content, /come from a sample of 314 messages/);
   assert.doesNotMatch(content, /Partial/);
   assert.equal(new Set(prompt.messages.map((m) => m.month)).size, 12);
   // Only public channels are ever searched, and bots are left out of every total shown.
@@ -382,6 +382,125 @@ test("sample pages cover every month, and follow where the messages are", () => 
   assert.deepEqual([0, 100, 200].map((s) => places.filter((p) => p.time >= s && p.time < s + 100).length), [1, 5, 2]);
   assert.equal(places.filter((p) => p.channelId === "busy").length, 6);
   assert.equal(new Set(places.map((p) => p.time)).size, 8);
+});
+
+test("a month's first page comes from a channel active that month", () => {
+  const places = samplePlaces(
+    [{ start: 0, end: 100, total: 100, channel: "archive" }, { start: 100, end: 200, total: 10000, channel: "new" }],
+    [["new", 10000]],
+    6,
+  );
+  assert.equal(places[0].channelId, "archive");
+  assert.ok(places.slice(1).every((p) => p.channelId === "new"));
+});
+
+/** A server with `size` messages in general, one every 2 minutes, and a well-loved message far back. */
+function longServer(size) {
+  const newest = Date.now() - 3600000;
+  const at = (i) => newest - i * 120000;
+  const loved = size - 50;
+  const all = Array.from({ length: size }, (_, i) => message(snowAt(at(i)), at(i), i === loved ? "Thank you for the letter" : `chat ${i}`, i % 4 ? "ashar" : "sunny", {
+    author: { id: i % 4 ? "1" : "2", username: i % 4 ? "ashar" : "sunny" },
+    reactions: i === loved ? [{ count: 29, emoji: { name: "🥹" } }] : i % 100 ? [] : [{ count: 2, emoji: { name: "💀" } }],
+  }));
+  return {
+    all,
+    page: (q) => all.filter((m) => BigInt(m.id) < BigInt(q.get("before"))).slice(0, 100),
+    search: () => Response.json({ total_results: size, messages: [] }),
+  };
+}
+
+test("a big server is read in full over several cron runs, then the recap is posted", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(9000);
+  const calls = mockServer(t, { ...big, ai: () => ({ headline: "What a year", funniest_index: -1 }) });
+  await yearlyWrapped({ ...interaction(), app_permissions: "0" }, runtime);
+  const ack = calls.find((c) => c.method === "PATCH").body.content;
+  assert.match(ack, /Reading all 9,000 messages .* in <#general> in about 15 minutes/);
+  assert.match(ack, /can't send messages in this channel yet/);
+
+  await yearlyWrapped(interaction(), runtime);
+  assert.match(calls.filter((c) => c.method === "PATCH").at(-1).body.content, /already reading/);
+
+  let runs = 0;
+  const posts = () => calls.filter((c) => c.hostname === "discord.com" && c.method === "POST");
+  while (!posts().length && runs < 10) {
+    const before = calls.length;
+    await runScheduledPosts(runtime);
+    runs++;
+    assert.ok(calls.length - before <= 50, `${calls.length - before} requests in one run`);
+  }
+  assert.equal(runs, 3);
+  const text = posts().map((c) => c.body.content).join("\n");
+  assert.match(text, /\*\*What a year\*\*/);
+  assert.match(text, /\*\*9,000\*\* messages from \*\*2\*\* people/);
+  assert.match(text, /Top contributors:\*\* ashar \(6,750\), sunny \(2,250\)/);
+  assert.match(text, /Busiest channels:\*\* <#general> \(9,000\)/);
+  assert.match(text, /Most reacted:\*\* "Thank you for the letter" · \w+ \(29\)/);
+  assert.match(text, /Top emoji:\*\* 💀 🥹/);
+  assert.doesNotMatch(text, /sample|Partial/);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM yearly_wrapped_reads").get().n, 0);
+  assert.equal(await continueYearlyWrapped(runtime), 0);
+});
+
+test("a scheduled recap for a big server is queued and posted in its channel", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(5000);
+  const calls = mockServer(t, { ...big, ai: () => ({ funniest_index: -1 }) });
+  assert.equal(await postDueYearlyWrapped(runtime), 0);
+  db.sqlite.prepare("INSERT INTO yearly_wrapped_schedules (channel_id, guild_id, send_at) VALUES ('news', 'g', 1)").run();
+  for (let i = 0; i < 3; i++) await runScheduledPosts(runtime);
+  const [post] = calls.filter((c) => c.hostname === "discord.com" && c.method === "POST");
+  assert.match(post.pathname, /channels\/news\/messages/);
+  assert.match(post.body.content, /\*\*5,000\*\* messages/);
+});
+
+test("when search is down, a big server is still read in full", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(5000);
+  const calls = mockServer(t, { ...big, search: () => Response.json({}, { status: 500 }), ai: () => ({ funniest_index: -1 }) });
+  await yearlyWrapped(interaction(), runtime);
+  assert.match(calls.find((c) => c.method === "PATCH").body.content, /Reading every message .* when it's ready/);
+  for (let i = 0; i < 2; i++) await continueYearlyWrapped(runtime);
+  assert.match(calls.find((c) => c.hostname === "discord.com" && c.method === "POST").body.content, /\*\*5,000\*\* messages/);
+});
+
+test("a channel made private mid-read is never quoted or named", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(9000);
+  const calls = mockServer(t, { ...big, news: [message("n", Date.now() - 7200000, "news item", "jules")], ai: () => ({ funniest_index: 0 }) });
+  await yearlyWrapped(interaction(), runtime);
+  await continueYearlyWrapped(runtime);
+  const serve = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const res = await serve(url, init);
+    if (!String(url).endsWith("/guilds/g/channels")) return res;
+    const channels = await res.json();
+    return Response.json(channels.map((c) => (c.id === "general" ? { ...c, permission_overwrites: [{ id: "g", type: 0, deny: String(1n << 10n) }] } : c)));
+  });
+  await continueYearlyWrapped(runtime);
+  const post = calls.find((c) => c.hostname === "discord.com" && c.method === "POST").body.content;
+  assert.doesNotMatch(post, /chat \d|<#general>/);
+  assert.match(post, /some public channels couldn't be read/);
+});
+
+test("a read that keeps failing gives up and says so", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(5000);
+  const calls = mockServer(t, big);
+  t.mock.method(console, "error", () => {});
+  await yearlyWrapped(interaction(), runtime);
+  const serve = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, init) =>
+    String(url).endsWith("/guilds/g") ? Promise.resolve(Response.json({}, { status: 500 })) : serve(url, init));
+  for (let i = 0; i < 6; i++) assert.equal(await continueYearlyWrapped(runtime), 1);
+  assert.match(calls.find((c) => c.method === "POST").body.content, /couldn't finish reading/);
+  assert.equal(await continueYearlyWrapped(runtime), 0);
 });
 
 test("months are split at local midnight, across clock changes", () => {

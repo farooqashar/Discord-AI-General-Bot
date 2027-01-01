@@ -28,7 +28,7 @@ import { trivia } from "./commands/trivia.js";
 import { vibeCheck } from "./commands/vibe-check.js";
 import { weather } from "./commands/weather.js";
 import { postDueWrapped, wrapped } from "./commands/wrapped.js";
-import { postDueYearlyWrapped, yearlyWrapped } from "./commands/yearly-wrapped.js";
+import { continueYearlyWrapped, postDueYearlyWrapped, yearlyWrapped } from "./commands/yearly-wrapped.js";
 import {
   EPHEMERAL,
   InteractionType,
@@ -93,14 +93,14 @@ export function errorRef(err) {
 
 export const SCHEDULED_POSTS_CRON = "*/5 * * * *";
 
-/** One Wrapped per run if any is due (it reads many channels); otherwise digests, birthdays, auto-pins and quote books. */
+/** One Wrapped per run if any is due (it reads many channels); otherwise digests, birthdays and auto-pins, then a batch of a queued yearly recap or quote books. */
 export async function runScheduledPosts(env) {
   try {
     if (await postDueWrapped(env)) return;
     if (await postDueYearlyWrapped(env)) return;
-    await postDueDigests(env);
-    await postDueBirthdays(env);
-    await runDueAutoPins(env);
+    const posted = (await postDueDigests(env)) + (await postDueBirthdays(env)) + (await runDueAutoPins(env));
+    // Reading a batch takes most of the run's requests, so it needs a run where nothing else was due.
+    if (!posted && (await continueYearlyWrapped(env))) return;
     await syncDueQuoteBooks(env);
   } catch (err) {
     console.error("Scheduled posts failed:", err);

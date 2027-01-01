@@ -17,6 +17,8 @@ const TIME_BUDGET_MS = 18000;
 const TOTALS_TIME_BUDGET_MS = 10000;
 // A full read needs about one request per 100 messages plus one per channel.
 const FULL_READ_MAX_PAGES = 25;
+// Up to about 2 hours of background reading. Anything bigger gets sampled.
+const BACKGROUND_MAX_PAGES = 1000;
 const MAX_SEARCH_CHANNELS = 500; // Discord's limit for one search
 // Later steps stop in turn, so each still gets some time on a slow day.
 const CHANNELS_TIME_BUDGET_MS = 12500;
@@ -80,7 +82,8 @@ export async function rankChannels(ids, total, maxSearches, countTogether) {
 
 /**
  * Where to read `count` pages of messages: at least one in each month if there
- * are enough, the rest where most messages are, in channels by their share.
+ * are enough, the rest where most messages are, in channels by their share. A
+ * month's first page comes from `month.channel`, known to be active then.
  */
 export function samplePlaces(months, channels, count) {
   if (!months.length || !channels.length || count <= 0) return [];
@@ -93,14 +96,22 @@ export function samplePlaces(months, channels, count) {
     return given;
   };
   const perMonth = give(months.map((m) => m.total), count, true);
-  const times = months.flatMap((m, i) =>
-    Array.from({ length: perMonth[i] }, (_, k) => m.start + ((k + 0.5) / perMonth[i]) * (m.end - m.start)));
+  const spots = months.flatMap((m, i) =>
+    Array.from({ length: perMonth[i] }, (_, k) => ({
+      time: m.start + ((k + 0.5) / perMonth[i]) * (m.end - m.start),
+      known: k === 0 ? m.channel : undefined,
+    })));
   // Hand out channels one page at a time, so each channel's pages spread over the period.
   const used = channels.map(() => 0);
-  return times.map((time, i) => {
+  return spots.map(({ time, known }, i) => {
     const share = channels.reduce((sum, [, n]) => sum + n, 0);
     const owed = (j) => ((i + 1) * channels[j][1]) / share - used[j];
     const pick = channels.reduce((best, _, j) => (owed(j) > owed(best) ? j : best), 0);
+    if (known) {
+      const j = channels.findIndex(([id]) => id === known);
+      if (j >= 0) used[j]++;
+      return { channelId: known, time };
+    }
     used[pick]++;
     return { channelId: channels[pick][0], time };
   });
@@ -145,8 +156,12 @@ const topKeys = (map, n) => [...map].sort((a, b) => b[1] - a[1]).slice(0, n).map
  * big for that, also `totals`: { total, months, channels, people } covering
  * the whole period, with `messages` only a sample spread over the months.
  * `complete` is false when even the totals miss part of the period.
+ *
+ * With `allowBackground`, a server that can't be read in one go returns
+ * { background: { total, pages } } instead, for startRead (yearly-read.js) to
+ * read over several runs. Both are undefined if search couldn't tell.
  */
-export async function collectYear(env, { guildId, since, until, ranges }) {
+export async function collectYear(env, { guildId, since, until, ranges, allowBackground = false }) {
   const started = Date.now();
   let used = 0;
   const outOfBudget = (message) => Object.assign(new Error(message), { outOfBudget: true });
@@ -221,6 +236,8 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
     const budgetMs = TOTALS_TIME_BUDGET_MS;
     const everything = await search({ start: since.getTime(), end: until.getTime(), humansOnly: false, budgetMs });
     if (everything.total_results / 100 + ids.length <= FULL_READ_MAX_PAGES) return await readEverything();
+    const pages = Math.ceil(everything.total_results / 100) + ids.length;
+    if (allowBackground && pages <= BACKGROUND_MAX_PAGES) return { background: { total: everything.total_results, pages } };
     const created = /^\d+$/.test(guild.id) ? snowflakeTime(guild.id) : 0;
     months = await mapLimit(ranges, 1, async (range) => {
       if (range.end <= created) return { ...range, total: 0, hits: [] }; // the server didn't exist yet
@@ -229,7 +246,8 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
       return { ...range, total: result.total_results, hits: (result.messages ?? []).flat() };
     });
   } catch (err) {
-    console.warn("Message search failed; reading recent history instead:", err.message);
+    console.warn("Message search failed:", err.message);
+    if (allowBackground) return { background: {} };
     return readEverything();
   }
 
@@ -243,6 +261,9 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
   const channelGuess = new Map();
   for (const month of months) {
     month.hits = month.hits.filter(usable);
+    const seen = new Map();
+    for (const m of month.hits) bump(seen, m.channel_id, 1);
+    [month.channel] = topKeys(seen, 1);
     for (const m of month.hits) {
       sample.set(m.id, m);
       bump(channelGuess, m.channel_id, month.total / month.hits.length);
@@ -262,7 +283,7 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
   const active = months.filter((m) => m.total > 0);
 
   // Leave requests for counting people and for at least one page per month.
-  const channelSearches = Math.min(MAX_CHANNEL_SEARCHES, REQUEST_BUDGET - used - TOP_PEOPLE - active.length);
+  const channelSearches = Math.min(MAX_CHANNEL_SEARCHES, REQUEST_BUDGET - used - TOP_PEOPLE - 2 - active.length);
   const byGuess = topKeys(new Map([...ids.map((id) => [id, 0]), ...channelGuess]), ids.length);
   const channelTotals = await rankChannels(byGuess, total, channelSearches, (channelIds) => countOf({ channelIds }, CHANNELS_TIME_BUDGET_MS));
 
@@ -306,6 +327,7 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
   return {
     messages,
     totals: {
+      sampled: true,
       total,
       months: months.map((m) => m.total),
       people,

@@ -13,6 +13,7 @@ import {
   splitMessage,
 } from "../discord.js";
 import { computeStats } from "./stats.js";
+import { continueRead, readInProgress, readMinutes, startRead } from "./yearly-read.js";
 import { collectYear, monthRanges } from "./yearly-search.js";
 
 // Safety limits for AI text and quotes. The AI is asked for less than this, so
@@ -131,17 +132,43 @@ async function recap(env, period, sample, monthFormat) {
   }
 }
 
-/** Build the recap text. It can be longer than one Discord message, so split it when sending. */
+/** The dates a recap covers: a calendar year so far, or the last 365 days. */
+function periodOf(year, now = new Date()) {
+  return {
+    since: year == null ? new Date(now.getTime() - 365 * 86400000) : new Date(Date.UTC(year, 0, 1)),
+    until: year == null ? now : new Date(Math.min(Date.UTC(year + 1, 0, 1), now)),
+  };
+}
+
+const zoneOf = (env, year) => (year == null ? env.TIMEZONE || "America/New_York" : "UTC");
+
+/** Build the recap text in one go. It can be longer than one Discord message, so split it when sending. */
 export async function buildYearlyWrapped(env, { guildId, year }) {
-  const timeZone = year == null ? env.TIMEZONE || "America/New_York" : "UTC";
-  const now = new Date();
-  const since = year == null ? new Date(now.getTime() - 365 * 86400000) : new Date(Date.UTC(year, 0, 1));
-  const until = year == null ? now : new Date(Math.min(Date.UTC(year + 1, 0, 1), now));
+  const { since, until } = periodOf(year);
+  const data = await collectYear(env, { guildId, since, until, ranges: monthRanges(since, until, zoneOf(env, year)) });
+  return formatRecap(env, { guildId, year, since, until, data });
+}
+
+/**
+ * Build the recap now if it fits in one run ({ text }). Otherwise queue it to be
+ * read in the background and posted in `channelId` ({ background }).
+ */
+async function buildOrQueue(env, { guildId, year, channelId }) {
+  const { since, until } = periodOf(year);
+  const ranges = monthRanges(since, until, zoneOf(env, year));
+  const data = await collectYear(env, { guildId, since, until, ranges, allowBackground: Boolean(env.DB) });
+  if (!data.background) return { text: await formatRecap(env, { guildId, year, since, until, data }) };
+  await startRead(env, { channelId, guildId, year, since, until });
+  return { background: data.background };
+}
+
+async function formatRecap(env, { guildId, year, since, until, data }) {
+  const timeZone = zoneOf(env, year);
   const formatDate = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "short", day: "numeric" });
-  const period = year == null ? `Last 365 days (${formatDate.format(since)} – ${formatDate.format(now)})` : `${year} (UTC)`;
+  const period = year == null ? `Last 365 days (${formatDate.format(since)} – ${formatDate.format(until)})` : `${year} (UTC)`;
   const title = `🎁 **Yearly Wrapped** · ${period}`;
   const ranges = monthRanges(since, until, timeZone);
-  const { messages, totals, note, complete } = await collectYear(env, { guildId, since, until, ranges });
+  const { messages, totals, note, complete } = data;
   if (!messages.length && !totals?.total) {
     const quiet = !complete ? "No messages found in the history scanned." : "A quiet year: no messages to wrap up.";
     return [title, quiet, note].filter(Boolean).join("\n");
@@ -172,7 +199,8 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   if (summary) lines.push(summary);
   if (highlights.length) lines.push("**Highlights**", ...highlights.map((h) => `• ${h}`));
   // With only a sample of the messages, there may be people we didn't see.
-  const people = totals && !totals.everyoneSeen ? `**${count(totals.peopleSeen)}+** people` : `**${count(stats.peopleCount)}** ${stats.peopleCount === 1 ? "person" : "people"}`;
+  const peopleCount = totals?.peopleSeen ?? stats.peopleCount;
+  const people = totals && !totals.everyoneSeen ? `**${count(peopleCount)}+** people` : `**${count(peopleCount)}** ${peopleCount === 1 ? "person" : "people"}`;
   lines.push("", `💬 **${count(stats.total)}** ${stats.total === 1 ? "message" : "messages"}${messages.length ? ` from ${people}` : ""}`);
   if (stats.people.length) lines.push(`🏆 **Top contributors:** ${stats.people.slice(0, 3).map(([name, n]) => `${short(name, 40)} (${count(n)})`).join(", ")}`);
   if (stats.channels.length) lines.push(`📍 **Busiest channels:** ${stats.channels.slice(0, 3).map(([id, n]) => `<#${id}> (${count(n)})`).join(", ")}`);
@@ -189,7 +217,7 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   const quote = (m) => `"${short(m.content, QUOTE_MAX) || "(attachment)"}" · ${short(authorName(m), 40)}`;
   if (stats.mostReacted) {
     const { message, reactions } = stats.mostReacted;
-    lines.push(`⭐ **Most reacted${totals ? " in the sample" : ""}:** ${quote(message)} (${count(reactions)}) <${link(message)}>`);
+    lines.push(`⭐ **Most reacted${totals?.sampled ? " in the sample" : ""}:** ${quote(message)} (${count(reactions)}) <${link(message)}>`);
   }
   const funniest = Number.isInteger(pick.funniest_index) && sample[pick.funniest_index];
   if (funniest && funniest.id !== stats.mostReacted?.message.id) {
@@ -198,6 +226,18 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   if (stats.emoji.length) lines.push(`**Top emoji:** ${stats.emoji.slice(0, 3).map(([e]) => e).join(" ")}`);
   if (note) lines.push(note);
   return lines.join("\n");
+}
+
+// Send Messages, or Send Messages in Threads when run in a thread. Administrator covers both.
+const SEND_MESSAGES = 1n << 11n;
+const SEND_IN_THREADS = 1n << 38n;
+
+/** Can the bot post a message of its own where the command was run? (Replies don't need this.) */
+function canPostHere(interaction) {
+  if (!interaction.app_permissions) return true; // Discord didn't say
+  const perms = BigInt(interaction.app_permissions);
+  const needed = [10, 11, 12].includes(interaction.channel?.type) ? SEND_IN_THREADS : SEND_MESSAGES;
+  return (perms & (needed | (1n << 3n))) !== 0n;
 }
 
 async function postRecap(env, channelId, text) {
@@ -240,12 +280,25 @@ export async function yearlyWrapped(interaction, env) {
     throw new UserFacingError("🔒 Only people who can manage channels can post Yearly Wrapped in another channel.");
   }
 
-  const content = await buildYearlyWrapped(env, { guildId, year });
-  if (postElsewhere) {
-    await postRecap(env, channelId, content);
+  const busy = env.DB && await readInProgress(env, guildId);
+  if (busy) {
+    await reply(`⏳ I'm already reading this server's messages for a Yearly Wrapped in <#${busy}>. Hang tight!`);
+    return;
+  }
+
+  const { text, background } = await buildOrQueue(env, { guildId, year, channelId });
+  if (background) {
+    const { total, pages } = background;
+    await reply(
+      `⏳ Reading ${total ? `all ${count(total)} messages` : "every message"} for Yearly Wrapped. ` +
+        `I'll post it in <#${channelId}> ${pages ? `in about ${readMinutes(pages)} minutes` : "when it's ready, which can take a while"}.` +
+        (postElsewhere || canPostHere(interaction) ? "" : "\n⚠️ I can't send messages in this channel yet. Ask an admin to allow it before then, or the recap won't show up."),
+    );
+  } else if (postElsewhere) {
+    await postRecap(env, channelId, text);
     await reply(`🎁 Posted Yearly Wrapped in <#${channelId}>.`);
   } else {
-    await replyWithText(env, interaction, content);
+    await replyWithText(env, interaction, text);
   }
 }
 
@@ -264,10 +317,29 @@ export async function postDueYearlyWrapped(env, { now = Date.now() } = {}) {
   if (!row) return 0;
 
   try {
-    const content = await buildYearlyWrapped(env, { guildId: row.guild_id, year: row.year });
-    await postRecap(env, row.channel_id, content);
+    const { text } = await buildOrQueue(env, { guildId: row.guild_id, year: row.year, channelId: row.channel_id });
+    if (text) await postRecap(env, row.channel_id, text);
   } catch (err) {
     console.error(`Scheduled Yearly Wrapped for ${row.channel_id} failed:`, err);
+  }
+  return 1;
+}
+
+/** Read the next batch of a queued recap, and post it once everything is read. Runs from the 5-minute cron. */
+export async function continueYearlyWrapped(env) {
+  const result = await continueRead(env);
+  if (!result) return 0;
+  const { job, data, failed } = result;
+  try {
+    if (data) {
+      const { channel_id, guild_id: guildId, year } = job;
+      const text = await formatRecap(env, { guildId, year, since: new Date(job.since), until: new Date(job.until), data });
+      await postRecap(env, channel_id, text);
+    } else if (failed) {
+      await postRecap(env, job.channel_id, "😕 I couldn't finish reading the messages for Yearly Wrapped. Please try `/yearly-wrapped` again later.");
+    }
+  } catch (err) {
+    console.error(`Posting Yearly Wrapped in ${job.channel_id} failed:`, err);
   }
   return 1;
 }
