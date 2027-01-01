@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildYearlyWrapped, postDueYearlyWrapped, yearlyWrapped } from "../src/commands/yearly-wrapped.js";
-import { monthRanges } from "../src/commands/yearly-search.js";
+import { monthRanges, rankChannels, samplePlaces } from "../src/commands/yearly-search.js";
 import { runScheduledPosts } from "../src/index.js";
 import { sqliteD1 } from "./fake-d1.js";
 
@@ -26,7 +26,7 @@ const interaction = (options = [], permissions = "0") => ({
   data: { name: "yearly-wrapped", options },
 });
 
-function mockServer(t, { general = [], news = [], ai, page, post, search } = {}) {
+function mockServer(t, { general = [], news = [], ai, page, post, search, guild = "g" } = {}) {
   const calls = [];
   const now = Date.now();
   const latest = snowAt(now);
@@ -44,13 +44,13 @@ function mockServer(t, { general = [], news = [], ai, page, post, search } = {})
     }
     if (method === "POST" && post) return post();
     if (method === "POST" || method === "PATCH") return Response.json({ id: "sent" });
-    if (pathname.endsWith("/guilds/g")) return Response.json({ id: "g", roles: [{ id: "g", permissions: READ }] });
+    if (pathname.endsWith("/guilds/g")) return Response.json({ id: guild, roles: [{ id: guild, permissions: READ }] });
     if (pathname.endsWith("/guilds/g/channels")) {
       return Response.json([
         { id: "general", type: 0, last_message_id: latest },
         { id: "news", type: 5, last_message_id: snowAt(now + 1) },
         { id: "adults", type: 0, last_message_id: latest, nsfw: true },
-        { id: "staff", type: 0, last_message_id: latest, permission_overwrites: [{ id: "g", type: 0, deny: String(1n << 10n) }] },
+        { id: "staff", type: 0, last_message_id: latest, permission_overwrites: [{ id: guild, type: 0, deny: String(1n << 10n) }] },
       ]);
     }
     if (pathname.endsWith("/messages/search")) {
@@ -255,12 +255,12 @@ test("a server too big to read gets whole-year totals from search and quotes fro
     return { funniest_index: -1 };
   } });
   const content = await buildYearlyWrapped(env, { ...server, year: 2024 });
-  assert.match(content, /\*\*12,000\*\* messages from \*\*2\+\*\* people/);
+  assert.match(content, /\*\*12,000\*\* messages from \*\*2\*\* people/);
   assert.match(content, /Top contributors:\*\* ashar \(7,200\), sunny \(4,800\)/);
   assert.match(content, /Busiest channels:\*\* <#general> \(8,400\), <#news> \(3,600\)/);
   assert.match(content, /By month:\*\* Jan: 1,000 · Feb: 1,000 · .* · Dec: 1,000/);
-  assert.match(content, /Most reacted:\*\* "middle of 11"/);
-  assert.match(content, /come from a sample of 312 messages/);
+  assert.match(content, /Most reacted in the sample:\*\* "middle of 1\d"/);
+  assert.match(content, /come from a sample of 311 messages/);
   assert.doesNotMatch(content, /Partial/);
   assert.equal(new Set(prompt.messages.map((m) => m.month)).size, 12);
   // Only public channels are ever searched, and bots are left out of every total shown.
@@ -269,10 +269,19 @@ test("a server too big to read gets whole-year totals from search and quotes fro
   assert.ok(calls.length <= 45, `${calls.length} requests`);
 });
 
+test("months before the server existed are neither searched nor listed", async (t) => {
+  const { queries, ...big } = bigServer();
+  const created = Date.UTC(2024, 10, 5);
+  mockServer(t, { ...big, guild: snowAt(created), ai: () => ({ funniest_index: -1 }) });
+  const content = await buildYearlyWrapped(env, { ...server, year: 2024 });
+  assert.match(content, /By month:\*\* Nov: 1,000 · Dec: 1,000\n/);
+  assert.equal(queries.filter((q) => q.get("limit") === "25").length, 2);
+});
+
 test("search results from threads or other channels are never quoted", async (t) => {
   const { queries, ...big } = bigServer({ hit: { channel_id: "private-thread", content: "secret" } });
   let prompts = 0;
-  const calls = mockServer(t, { ...big, ai: () => { prompts++; return { funniest_index: 0 }; } });
+  const calls = mockServer(t, { ...big, page: () => [], ai: () => { prompts++; return { funniest_index: 0 }; } });
   const content = await buildYearlyWrapped(env, { ...server, year: 2024 });
   assert.doesNotMatch(content, /secret|private-thread|0\+|Most reacted/);
   // The totals are still worth showing.
@@ -347,6 +356,32 @@ test("a 2015 recap never sends a negative search cursor", async (t) => {
   const content = await buildYearlyWrapped(env, { ...server, year: 2015 });
   assert.match(content, /\*\*12,000\*\* messages/);
   assert.ok(queries.every((q) => !q.get("min_id")?.startsWith("-")));
+});
+
+test("the busiest channels are found among many, even when none were sampled", async () => {
+  const sizes = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`c${i}`, 10 + i]));
+  Object.assign(sizes, { c5: 6271, c22: 3900, c37: 1500 });
+  const ids = Object.keys(sizes);
+  const sum = (list) => list.reduce((n, id) => n + sizes[id], 0);
+  let searches = 0;
+  const ranked = await rankChannels(ids, sum(ids), 14, async (list) => (searches++, sum(list)));
+  assert.deepEqual(ranked.slice(0, 3), [["c5", 6271], ["c22", 3900], ["c37", 1500]]);
+  assert.ok(searches <= 14);
+  // Out of searches: only channels that certainly rank are returned.
+  assert.deepEqual(await rankChannels(ids, sum(ids), 2, async (list) => sum(list)), []);
+  assert.deepEqual(await rankChannels(ids, sum(ids), 14, async () => null), []);
+});
+
+test("sample pages cover every month, and follow where the messages are", () => {
+  const places = samplePlaces(
+    [{ start: 0, end: 100, total: 10 }, { start: 100, end: 200, total: 9000 }, { start: 200, end: 300, total: 3300 }],
+    [["busy", 900], ["calm", 300]],
+    8,
+  );
+  assert.equal(places.length, 8);
+  assert.deepEqual([0, 100, 200].map((s) => places.filter((p) => p.time >= s && p.time < s + 100).length), [1, 5, 2]);
+  assert.equal(places.filter((p) => p.channelId === "busy").length, 6);
+  assert.equal(new Set(places.map((p) => p.time)).size, 8);
 });
 
 test("months are split at local midnight, across clock changes", () => {
