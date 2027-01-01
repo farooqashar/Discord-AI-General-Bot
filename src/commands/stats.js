@@ -149,6 +149,9 @@ export function formatStats(stats, { where, days, guildId, channelId, capped, se
 /** When a message or channel's latest message was sent, from its snowflake ID. */
 export const snowflakeTime = (id) => Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
 
+/** The smallest ID a message sent at this time (in milliseconds) could have. */
+export const snowflakeAt = (ms) => String((BigInt(Math.floor(ms)) - DISCORD_EPOCH) << 22n);
+
 /**
  * The asker's server-wide permissions, from @everyone plus their roles.
  * (The permissions Discord attaches to a command already include the
@@ -228,22 +231,41 @@ export async function channelIsPublic(env, guildId, channelId) {
   return isPublicChannel(guild, source);
 }
 
-/**
- * Messages from every channel `member` can read (or, with no member, every
- * public channel), busiest-recently first, within the request budget.
- */
-export async function fetchServerMessages(env, { guildId, member, since, until }) {
-  const [guild, channels] = await Promise.all([
-    discordApi(env, `/guilds/${guildId}`),
-    discordApi(env, `/guilds/${guildId}/channels`),
-  ]);
-  const base = member && basePermissions(guild, member);
-  const readable = member ? (c) => canRead(channelPermissions(member, guildId, c, base)) : (c) => isPublicChannel(guild, c);
-  const candidates = channels
+/** Text and announcement channels used since a date that pass `readable`, most recently active first. */
+function activeTextChannels(channels, since, readable) {
+  return channels
     .filter((c) => c.type === 0 || c.type === 5) // text and announcement channels
     .filter((c) => c.last_message_id && snowflakeTime(c.last_message_id) >= since.getTime())
     .filter(readable)
     .sort((a, b) => (BigInt(b.last_message_id) > BigInt(a.last_message_id) ? 1 : -1));
+}
+
+/** The active text channels everyone in the server can read. */
+export const publicTextChannels = (guild, channels, since) =>
+  activeTextChannels(channels, since, (c) => isPublicChannel(guild, c));
+
+/**
+ * Messages from every channel `member` can read (or, with no member, every
+ * public channel), busiest-recently first, within the request budget.
+ * Pass `server` ({ guild, channels }) if they're already loaded, and `request`
+ * to send requests another way; it ends the scan early by throwing an error
+ * with `outOfBudget` set.
+ */
+export async function fetchServerMessages(
+  env,
+  {
+    guildId, member, since, until, server,
+    request = (path) => discordApi(env, path),
+    timeBudgetMs = SERVER_TIME_BUDGET_MS,
+  },
+) {
+  const { guild, channels } = server ?? await Promise.all([
+    request(`/guilds/${guildId}`),
+    request(`/guilds/${guildId}/channels`),
+  ]).then(([guild, channels]) => ({ guild, channels }));
+  const base = member && basePermissions(guild, member);
+  const readable = member ? (c) => canRead(channelPermissions(member, guildId, c, base)) : (c) => isPublicChannel(guild, c);
+  const candidates = activeTextChannels(channels, since, readable);
 
   const messages = [];
   const started = Date.now();
@@ -253,13 +275,13 @@ export async function fetchServerMessages(env, { guildId, member, since, until }
   let failed = 0;
   let stoppedEarly = false;
   const outOfBudget = () =>
-    pages >= SERVER_PAGE_BUDGET || messages.length >= SERVER_MAX_MESSAGES || Date.now() - started > SERVER_TIME_BUDGET_MS;
+    pages >= SERVER_PAGE_BUDGET || messages.length >= SERVER_MAX_MESSAGES || Date.now() - started > timeBudgetMs;
   for (const channel of candidates) {
     if (outOfBudget()) {
       stoppedEarly = true;
       break;
     }
-    let before = until ? String((BigInt(until.getTime()) - DISCORD_EPOCH) << 22n) : undefined;
+    let before = until ? snowflakeAt(until.getTime()) : undefined;
     try {
       for (;;) {
         if (outOfBudget()) {
@@ -267,10 +289,7 @@ export async function fetchServerMessages(env, { guildId, member, since, until }
           break;
         }
         pages++;
-        const page = await discordApi(
-          env,
-          `/channels/${channel.id}/messages?limit=100${before ? `&before=${before}` : ""}`,
-        );
+        const page = await request(`/channels/${channel.id}/messages?limit=100${before ? `&before=${before}` : ""}`);
         const recent = page.filter((m) => new Date(m.timestamp) >= since);
         messages.push(...recent.map((m) => ({ ...m, channel_id: m.channel_id ?? channel.id })));
         if (recent.length < page.length || page.length < 100) break;
@@ -282,7 +301,7 @@ export async function fetchServerMessages(env, { guildId, member, since, until }
       // keep whatever was already counted.
       if (err.status === 403) {
         unreadable++;
-      } else if (/too many subrequests/i.test(err.message)) {
+      } else if (err.outOfBudget || /too many subrequests/i.test(err.message)) {
         console.warn("Hit the request limit while reading channels; using what was read so far");
         stoppedEarly = true;
         break;

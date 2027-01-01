@@ -12,7 +12,8 @@ import {
   sendChannelMessage,
   splitMessage,
 } from "../discord.js";
-import { computeStats, fetchServerMessages } from "./stats.js";
+import { computeStats } from "./stats.js";
+import { collectYear, monthRanges } from "./yearly-search.js";
 
 // Safety limits for AI text and quotes. The AI is asked for less than this, so
 // its lines normally fit whole; quotes longer than this end in "…" and a link.
@@ -83,7 +84,9 @@ const short = (text, limit) => {
   const trimmed = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
   if (trimmed.length <= limit) return trimmed;
   const space = trimmed.lastIndexOf(" ", limit - 1);
-  const cut = trimmed.slice(0, space > limit / 2 ? space : limit - 1);
+  const unbreakable = /^[([]*(https?:\/\/|<)/.test(trimmed.slice(space + 1)); // a link, mention or custom emoji
+  if (space < 0 && unbreakable) return "(long link)";
+  const cut = trimmed.slice(0, unbreakable || space > limit / 2 ? space : limit - 1);
   return `${cut.replace(/[\uD800-\uDBFF]$/, "")}…`; // never leave half an emoji
 };
 const count = (n) => n.toLocaleString("en-US");
@@ -133,23 +136,18 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   const timeZone = year == null ? env.TIMEZONE || "America/New_York" : "UTC";
   const now = new Date();
   const since = year == null ? new Date(now.getTime() - 365 * 86400000) : new Date(Date.UTC(year, 0, 1));
-  const until = year == null ? undefined : new Date(Date.UTC(year + 1, 0, 1));
+  const until = year == null ? now : new Date(Math.min(Date.UTC(year + 1, 0, 1), now));
   const formatDate = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "short", day: "numeric" });
   const period = year == null ? `Last 365 days (${formatDate.format(since)} – ${formatDate.format(now)})` : `${year} (UTC)`;
   const title = `🎁 **Yearly Wrapped** · ${period}`;
-  const result = await fetchServerMessages(env, { guildId, member: null, since, until });
-  const messages = result.messages.filter((m) => !m.author?.bot && (!until || new Date(m.timestamp) < until));
-  const note = result.stoppedEarly
-    ? "*Partial recap: the history scan stopped early.*"
-    : result.failed || result.unreadable
-      ? "*Partial recap: some public channels couldn't be read.*"
-      : "";
-  if (!messages.length) {
-    const quiet = note ? "No messages found in the history scanned." : "A quiet year: no messages to wrap up.";
+  const ranges = monthRanges(since, until, timeZone);
+  const { messages, totals, note, complete } = await collectYear(env, { guildId, since, until, ranges });
+  if (!messages.length && !totals?.total) {
+    const quiet = !complete ? "No messages found in the history scanned." : "A quiet year: no messages to wrap up.";
     return [title, quiet, note].filter(Boolean).join("\n");
   }
 
-  const stats = computeStats(messages, timeZone);
+  const stats = { ...computeStats(messages, timeZone), ...totals };
   const monthFormat = new Intl.DateTimeFormat("en-US", { timeZone, month: "long", year: "numeric" });
   const months = new Map();
   for (const m of messages) {
@@ -157,7 +155,12 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
     if (!months.has(month)) months.set(month, []);
     months.get(month).push(m);
   }
-  const busiestMonth = [...months].sort((a, b) => b[1].length - a[1].length)[0][0];
+  const monthTotals = totals?.months ?? ranges.map(({ start, end }) =>
+    messages.filter((m) => {
+      const time = new Date(m.timestamp).getTime();
+      return time >= start && time < end;
+    }).length);
+  const busiestMonth = monthFormat.format(new Date(ranges[monthTotals.indexOf(Math.max(...monthTotals))].start));
   const sample = sampleMonths(months);
   const pick = await recap(env, period, sample, monthFormat);
   const headline = short(pick.headline, HEADLINE_MAX);
@@ -168,13 +171,17 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   if (headline) lines.push(`**${headline}**`);
   if (summary) lines.push(summary);
   if (highlights.length) lines.push("**Highlights**", ...highlights.map((h) => `• ${h}`));
-  lines.push(
-    "",
-    `💬 **${count(stats.total)}** ${stats.total === 1 ? "message" : "messages"} from **${count(stats.peopleCount)}** ${stats.peopleCount === 1 ? "person" : "people"}`,
-    `🏆 **Top contributors:** ${stats.people.slice(0, 3).map(([name, n]) => `${short(name, 40)} (${count(n)})`).join(", ")}`,
-    `📍 **Busiest channels:** ${stats.channels.slice(0, 3).map(([id, n]) => `<#${id}> (${count(n)})`).join(", ")}`,
-    `📅 **Busiest month:** ${busiestMonth}`,
-  );
+  // With only a sample of the messages, there may be people we didn't see.
+  const people = totals ? `**${count(totals.peopleSeen)}+** people` : `**${count(stats.peopleCount)}** ${stats.peopleCount === 1 ? "person" : "people"}`;
+  lines.push("", `💬 **${count(stats.total)}** ${stats.total === 1 ? "message" : "messages"}${messages.length ? ` from ${people}` : ""}`);
+  if (stats.people.length) lines.push(`🏆 **Top contributors:** ${stats.people.slice(0, 3).map(([name, n]) => `${short(name, 40)} (${count(n)})`).join(", ")}`);
+  if (stats.channels.length) lines.push(`📍 **Busiest channels:** ${stats.channels.slice(0, 3).map(([id, n]) => `<#${id}> (${count(n)})`).join(", ")}`);
+  lines.push(`📅 **Busiest month:** ${busiestMonth}`);
+  // A partial scan would make the months it missed look silent.
+  if (complete && monthTotals.filter(Boolean).length > 1) {
+    const label = new Intl.DateTimeFormat("en-US", { timeZone, month: "short", ...(year == null ? { year: "numeric" } : {}) });
+    lines.push(`📈 **By month:** ${ranges.map(({ start }, i) => `${label.format(new Date(start))}: ${count(monthTotals[i])}`).join(" · ")}`);
+  }
   const link = (m) => `https://discord.com/channels/${guildId}/${m.channel_id}/${m.id}`;
   const quote = (m) => `"${short(m.content, QUOTE_MAX) || "(attachment)"}" · ${short(authorName(m), 40)}`;
   if (stats.mostReacted) {
@@ -185,7 +192,7 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   if (funniest && funniest.id !== stats.mostReacted?.message.id) {
     lines.push(`😂 **Funniest:** ${quote(funniest)} <${link(funniest)}>`);
   }
-  if (stats.emoji.length) lines.push(`**Top emoji:** ${stats.emoji[0][0]}`);
+  if (stats.emoji.length) lines.push(`**Top emoji:** ${stats.emoji.slice(0, 3).map(([e]) => e).join(" ")}`);
   if (note) lines.push(note);
   return lines.join("\n");
 }

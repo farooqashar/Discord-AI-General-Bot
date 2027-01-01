@@ -1,0 +1,259 @@
+// Collects a year of a server's public messages for /yearly-wrapped.
+//
+// Reading every message only works for small servers: a run gets 50 outside
+// requests on Cloudflare's free plan, and each one returns at most 100
+// messages. Bigger servers use Discord's message search instead, which returns
+// totals for a date range, channel or person without reading the messages.
+// Quotes, reactions and emoji then come from messages sampled in every month.
+
+import { authorName, discordApi } from "../discord.js";
+import { fetchServerMessages, publicTextChannels, snowflakeAt } from "./stats.js";
+
+// Requests this file may make, retries included. The other 8 are left for the
+// AI call and for posting the recap.
+const REQUEST_BUDGET = 42;
+const TIME_BUDGET_MS = 18000;
+// If the monthly totals take longer than this, there's still time to fall back.
+const TOTALS_TIME_BUDGET_MS = 10000;
+// A full read needs about one request per 100 messages plus one per channel.
+const FULL_READ_MAX_PAGES = 25;
+const MAX_SEARCH_CHANNELS = 500; // Discord's limit for one search
+const TOP_CHANNELS = 5;
+const TOP_PEOPLE = 6;
+// Searches go one at a time: when Discord rate limits one, the others would only
+// use up requests retrying alongside it.
+const PAGES_AT_ONCE = 3;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Run `fn` over `items`, `limit` at a time, keeping their order. */
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  let stopped = false;
+  const worker = async () => {
+    while (!stopped && next < items.length) {
+      const i = next++;
+      try {
+        out[i] = await fn(items[i]);
+      } catch (err) {
+        stopped = true; // don't keep spending requests once one has failed for good
+        throw err;
+      }
+    }
+  };
+  const results = await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  const failed = results.find((r) => r.status === "rejected");
+  if (failed) throw failed.reason;
+  return out;
+}
+
+/** When a month starts (midnight on the 1st) in a time zone. */
+function monthStart(year, month, timeZone) {
+  const wall = Date.UTC(year, month, 1);
+  const format = new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+  });
+  const offsetAt = (ms) => {
+    const p = Object.fromEntries(format.formatToParts(new Date(ms)).map(({ type, value }) => [type, Number(value)]));
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - ms;
+  };
+  const guess = wall - offsetAt(wall);
+  return wall - offsetAt(guess); // again, in case the clocks changed in between
+}
+
+/** The calendar months between two dates, as { start, end } in milliseconds. The first and last can be partial. */
+export function monthRanges(since, until, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric" }).formatToParts(since);
+  const year = Number(parts.find((p) => p.type === "year").value);
+  const month = Number(parts.find((p) => p.type === "month").value) - 1;
+  const ranges = [];
+  let start = since.getTime();
+  for (let i = 1; start < until.getTime(); i++) {
+    const end = Math.min(monthStart(year, month + i, timeZone), until.getTime());
+    ranges.push({ start, end });
+    start = end;
+  }
+  return ranges;
+}
+
+const bump = (map, key, n) => map.set(key, (map.get(key) ?? 0) + n);
+const topKeys = (map, n) => [...map].sort((a, b) => b[1] - a[1]).slice(0, n).map(([key]) => key);
+
+/**
+ * Public human messages from `since` to `until` (both Dates), split by `ranges`.
+ *
+ * Returns { messages, note } after reading everything, or, for a server too
+ * big for that, also `totals`: { total, months, channels, people } covering
+ * the whole period, with `messages` only a sample spread over the months.
+ * `complete` is false when even the totals miss part of the period.
+ */
+export async function collectYear(env, { guildId, since, until, ranges }) {
+  const started = Date.now();
+  let used = 0;
+  const outOfBudget = (message) => Object.assign(new Error(message), { outOfBudget: true });
+  const api = async (path, budgetMs = TIME_BUDGET_MS) => {
+    const timeoutMs = started + budgetMs - Date.now();
+    if (timeoutMs <= 0) throw outOfBudget("Ran out of time collecting the year");
+    return discordApi(env, path, {
+      timeoutMs,
+      onRequest: () => {
+        if (used >= REQUEST_BUDGET) throw outOfBudget("Used up the requests for collecting the year");
+        used++;
+      },
+    });
+  };
+
+  const [guild, everyChannel] = await Promise.all([api(`/guilds/${guildId}`), api(`/guilds/${guildId}/channels`)]);
+  // The recap can be posted anywhere, so it never covers age-restricted channels.
+  const allChannels = everyChannel.filter((c) => !c.nsfw);
+  const channels = publicTextChannels(guild, allChannels, since);
+  const ids = channels.map((c) => c.id).slice(0, MAX_SEARCH_CHANNELS);
+
+  const search = async ({ start, end, channelIds = ids, authorId, humansOnly = true, limit = 1, budgetMs }) => {
+    const query = new URLSearchParams({
+      limit: String(limit),
+      max_id: snowflakeAt(end),
+    });
+    const first = BigInt(snowflakeAt(start));
+    if (first > 0n) query.set("min_id", String(first - 1n)); // "after this ID", so step back one; 2015 starts at ID 0
+    for (const id of channelIds) query.append("channel_id", id);
+    if (authorId) query.append("author_id", authorId);
+    if (humansOnly) query.append("author_type", "user");
+    const path = `/guilds/${guildId}/messages/search?${query}`;
+    let result = await api(path, budgetMs);
+    if (typeof result?.total_results !== "number") {
+      // Discord answers 202 with no results while it builds the search index.
+      await sleep(Math.min(Math.max(result?.retry_after || 1, 0.5), 2) * 1000);
+      result = await api(path, budgetMs);
+    }
+    if (typeof result?.total_results !== "number") throw new Error("Discord's message search isn't ready yet");
+    return result;
+  };
+
+  // Reading up to now needs no cursor, only a period that has ended does.
+  const cursorUntil = until.getTime() < started - 60000 ? until : undefined;
+  const readEverything = async () => {
+    const result = await fetchServerMessages(env, {
+      guildId,
+      member: null,
+      since,
+      until: cursorUntil,
+      server: { guild, channels: allChannels },
+      request: (path) => api(path), // retries count against the budget, so the reply always gets through
+      timeBudgetMs: started + TIME_BUDGET_MS - Date.now(),
+    });
+    const note = result.stoppedEarly
+      ? "*Partial recap: the history scan stopped early.*"
+      : result.failed || result.unreadable
+        ? "*Partial recap: some public channels couldn't be read.*"
+        : "";
+    return {
+      messages: result.messages.filter((m) => !m.author?.bot && new Date(m.timestamp) < until),
+      complete: !note,
+      note,
+    };
+  };
+
+  if (!ids.length) return readEverything();
+
+  let months;
+  let indexing = false;
+  try {
+    const budgetMs = TOTALS_TIME_BUDGET_MS;
+    const everything = await search({ start: since.getTime(), end: until.getTime(), humansOnly: false, budgetMs });
+    if (everything.total_results / 100 + ids.length <= FULL_READ_MAX_PAGES) return await readEverything();
+    months = await mapLimit(ranges, 1, async (range) => {
+      const result = await search({ ...range, limit: 25, budgetMs });
+      if (result.doing_deep_historical_index) indexing = true;
+      return { ...range, total: result.total_results, hits: (result.messages ?? []).flat() };
+    });
+  } catch (err) {
+    console.warn("Message search failed; reading recent history instead:", err.message);
+    return readEverything();
+  }
+
+  const isPublic = new Set(ids);
+  // Search can also return threads, and a private thread must never be quoted.
+  const usable = (m) => {
+    const time = new Date(m.timestamp).getTime();
+    return isPublic.has(m.channel_id) && !m.author?.bot && time >= since.getTime() && time < until.getTime();
+  };
+  const sample = new Map();
+  const channelGuess = new Map();
+  for (const month of months) {
+    month.hits = month.hits.filter(usable);
+    for (const m of month.hits) {
+      sample.set(m.id, m);
+      bump(channelGuess, m.channel_id, month.total / month.hits.length);
+    }
+  }
+
+  // Search results leave out reactions, so also read one page from the middle
+  // of each month, in the channel that seems busiest then.
+  const pages = await mapLimit(months.filter((m) => m.hits.length), PAGES_AT_ONCE, async (month) => {
+    const seen = new Map();
+    for (const m of month.hits) bump(seen, m.channel_id, 1);
+    const [channelId] = topKeys(seen, 1);
+    const around = snowflakeAt((month.start + month.end) / 2);
+    try {
+      const page = await api(`/channels/${channelId}/messages?limit=100&around=${around}`);
+      return page.map((m) => ({ ...m, channel_id: m.channel_id ?? channelId })).filter(usable);
+    } catch (err) {
+      console.warn(`Couldn't sample channel ${channelId} for the yearly recap:`, err.message);
+      return [];
+    }
+  });
+  for (const m of pages.flat()) sample.set(m.id, m);
+
+  const messages = [...sample.values()];
+  const names = new Map();
+  const peopleGuess = new Map();
+  for (const month of months) {
+    const inMonth = messages.filter((m) => {
+      const time = new Date(m.timestamp).getTime();
+      return time >= month.start && time < month.end && m.author?.id;
+    });
+    for (const m of inMonth) {
+      names.set(m.author.id, authorName(m));
+      bump(peopleGuess, m.author.id, month.total / inMonth.length);
+    }
+  }
+
+  // Exact totals for the channels and people that look busiest in the sample.
+  const period = { start: since.getTime(), end: until.getTime() };
+  const countOf = async (filter) => {
+    try {
+      return (await search({ ...period, ...filter })).total_results;
+    } catch (err) {
+      console.warn("Skipped a yearly total:", err.message);
+      return null;
+    }
+  };
+  const likelyChannels = topKeys(new Map([...ids.map((id) => [id, 0]), ...channelGuess]), TOP_CHANNELS);
+  const rank = async (keys, filterFor, nameOf = (key) => key) => {
+    const counts = await mapLimit(keys, 1, (key) => countOf(filterFor(key)));
+    // Without one of the likely top three, the ranking could name the wrong winner, so show none.
+    if (counts.slice(0, 3).includes(null)) return [];
+    return keys.map((key, i) => [nameOf(key), counts[i]]).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  };
+  const people = await rank(topKeys(peopleGuess, TOP_PEOPLE), (id) => ({ authorId: id }), (id) => names.get(id));
+  const busiest = await rank(likelyChannels, (id) => ({ channelIds: [id] }));
+
+  return {
+    messages,
+    totals: {
+      total: months.reduce((sum, m) => sum + m.total, 0),
+      months: months.map((m) => m.total),
+      people,
+      channels: busiest,
+      peopleSeen: names.size,
+    },
+    complete: !indexing,
+    note: indexing
+      ? "*Discord is still indexing older messages, so these totals may be low.*"
+      : !messages.length
+        ? "*Totals cover the whole period, but no messages could be sampled for quotes.*"
+        : `*Totals cover the whole period. Quotes, reactions and emoji come from a sample of ${messages.length.toLocaleString("en-US")} messages.*`,
+  };
+}
