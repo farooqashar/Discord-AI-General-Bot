@@ -491,6 +491,88 @@ test("a channel made private mid-read is never quoted or named", async (t) => {
   assert.match(post, /some public channels couldn't be read/);
 });
 
+test("a channel made private after it was read adds nothing to the recap", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(9000);
+  // "news" is read last, so make it the one that stays public.
+  const calls = mockServer(t, { ...big, news: [message("n", Date.now() - 7200000, "news item", "jules")], ai: () => ({ funniest_index: -1 }) });
+  await yearlyWrapped(interaction(), runtime);
+  await continueYearlyWrapped(runtime);
+  const row = () => JSON.parse(db.sqlite.prepare("SELECT state FROM yearly_wrapped_reads").get().state);
+  const state = row();
+  assert.ok(Object.keys(state.channels).includes("general"));
+  const serve = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const res = await serve(url, init);
+    if (!String(url).endsWith("/guilds/g/channels")) return res;
+    return Response.json((await res.json()).map((c) => (c.id === "general" ? { ...c, permission_overwrites: [{ id: "g", type: 0, deny: String(1n << 10n) }] } : c)));
+  });
+  await continueYearlyWrapped(runtime);
+  const post = calls.find((c) => c.hostname === "discord.com" && c.method === "POST").body.content;
+  assert.match(post, /\*\*1\*\* message from/);
+  assert.doesNotMatch(post, /ashar|sunny|💀|🥹/);
+});
+
+test("a run that's cut off keeps its progress, and the next one carries on", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(5000);
+  const calls = mockServer(t, { ...big, ai: () => ({ funniest_index: -1 }) });
+  await yearlyWrapped(interaction(), runtime);
+  const serve = globalThis.fetch;
+  let pages = 0;
+  let cut;
+  const stopped = new Promise((resolve) => (cut = resolve));
+  const fetchMock = t.mock.method(globalThis, "fetch", (url, init) => {
+    if (!String(url).includes("/messages?") || ++pages <= 20) return serve(url, init);
+    cut();
+    return new Promise(() => {}); // the run dies here
+  });
+  const now = Date.now();
+  continueYearlyWrapped(runtime);
+  await stopped;
+  const saved = db.sqlite.prepare("SELECT state, claimed_at FROM yearly_wrapped_reads").get();
+  assert.equal(JSON.parse(saved.state).pages, 16);
+  fetchMock.mock.mockImplementation(serve);
+  t.mock.method(Date, "now", () => now + 300000);
+  for (let i = 0; i < 2; i++) await continueYearlyWrapped(runtime);
+  const post = calls.find((c) => c.hostname === "discord.com" && c.method === "POST").body.content;
+  assert.match(post, /\*\*5,000\*\* messages/);
+});
+
+test("a scheduled recap waits while the server is being read for another one", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(5000);
+  const calls = mockServer(t, { ...big, ai: () => ({ funniest_index: -1 }) });
+  await yearlyWrapped({ ...interaction(), member: { permissions: "0", user: { id: "u1" } } }, runtime);
+  assert.equal(await postDueYearlyWrapped(runtime), 0);
+  db.sqlite.prepare("INSERT INTO yearly_wrapped_schedules (channel_id, guild_id, send_at) VALUES ('general', 'g', 1)").run();
+  const posts = () => calls.filter((c) => c.hostname === "discord.com" && c.method === "POST").map((c) => c.body.content);
+  for (let i = 0; i < 2; i++) await runScheduledPosts(runtime);
+  assert.equal(posts().length, 1);
+  assert.match(posts()[0], /\*\*5,000\*\* messages/);
+  // The first recap counted against the person who asked for it.
+  assert.equal(db.sqlite.prepare("SELECT count FROM ai_usage WHERE scope = 'user:u1'").get().count, 1);
+  for (let i = 0; i < 3; i++) await runScheduledPosts(runtime);
+  assert.equal(posts().length, 3); // the notice, then the second recap
+});
+
+test("progress still fits in the database with a huge number of people", async (t) => {
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const { all, ...big } = longServer(9000);
+  all.forEach((m, i) => (m.author = { id: String(10n ** 18n + BigInt(i)), username: `👩‍🚀`.repeat(12) }));
+  const calls = mockServer(t, { ...big, ai: () => ({ funniest_index: -1 }) });
+  await yearlyWrapped(interaction(), runtime);
+  for (let i = 0; i < 2; i++) await continueYearlyWrapped(runtime);
+  const { state } = db.sqlite.prepare("SELECT state FROM yearly_wrapped_reads").get();
+  assert.ok(Buffer.byteLength(state) < 2_000_000, `${Buffer.byteLength(state)} bytes`);
+  await continueYearlyWrapped(runtime);
+  assert.match(calls.find((c) => c.hostname === "discord.com" && c.method === "POST").body.content, /\*\*9,000\*\* messages from \*\*5,000\+\*\* people/);
+});
+
 test("a read that keeps failing gives up and says so", async (t) => {
   const db = scheduleDb(t);
   const runtime = { ...env, DB: db };

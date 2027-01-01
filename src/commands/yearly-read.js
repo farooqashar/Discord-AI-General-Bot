@@ -12,20 +12,31 @@ const REQUESTS_PER_RUN = 42;
 const PAGES_PER_RUN = 38; // what a run usually manages, for the time estimate
 const RUN_TIME_MS = 120_000;
 // A run that hasn't finished after this long died, so another may take over.
-const CLAIM_SECONDS = 600;
+// Longer than a run can last, but short enough for the next 5-minute run.
+const CLAIM_SECONDS = 240;
 const MAX_ATTEMPTS = 5;
 const CHANNEL_TRIES = 3;
 // Stops a read that could go on for days, when search couldn't say how big the server is.
 const MAX_PAGES = 1500;
-const KEPT_PER_MONTH = 60;
+// The free plan also stops a run that uses too much processor time, so progress
+// is saved along the way. After a run was stopped, the next saves every page.
+const SAVE_EVERY = 8;
+// Messages kept for quotes and the AI, which reads up to 120.
+const SAMPLE_SIZE = 120;
+const KEPT_PER_MONTH = 20;
 const KEPT_TEXT = 600;
+// The saved progress has to fit in one 2 MB database field.
+const MAX_PEOPLE = 5000;
+const MAX_PEOPLE_ENTRIES = 15000;
+const MAX_EMOJI_ENTRIES = 2000;
 
-async function ensureTable(env) {
+export async function ensureReadsTable(env) {
   await env.DB.prepare(
     `CREATE TABLE IF NOT EXISTS yearly_wrapped_reads (
        channel_id TEXT PRIMARY KEY,
        guild_id TEXT NOT NULL,
        year INTEGER,
+       created_by TEXT,
        since INTEGER NOT NULL,
        until INTEGER NOT NULL,
        state TEXT,
@@ -41,19 +52,19 @@ export const readMinutes = (pages) => Math.max(1, Math.ceil(pages / PAGES_PER_RU
 
 /** The channel a server's recap is already being prepared for, if any. */
 export async function readInProgress(env, guildId) {
-  await ensureTable(env);
+  await ensureReadsTable(env);
   return (await env.DB.prepare("SELECT channel_id FROM yearly_wrapped_reads WHERE guild_id = ?").bind(guildId).first())?.channel_id;
 }
 
 /** Queue a full read. `channelId` is where the recap goes; the newest request for a channel wins. */
-export async function startRead(env, { channelId, guildId, year, since, until }) {
-  await ensureTable(env);
+export async function startRead(env, { channelId, guildId, year, since, until, userId }) {
+  await ensureReadsTable(env);
   await env.DB.prepare(
-    `INSERT INTO yearly_wrapped_reads (channel_id, guild_id, year, since, until) VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO yearly_wrapped_reads (channel_id, guild_id, year, since, until, created_by) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(channel_id) DO UPDATE SET guild_id = excluded.guild_id, year = excluded.year, since = excluded.since,
-       until = excluded.until, state = NULL, attempts = 0, claimed_at = NULL, created_at = excluded.created_at`,
+       until = excluded.until, created_by = excluded.created_by, state = NULL, attempts = 0, claimed_at = NULL, created_at = excluded.created_at`,
   )
-    .bind(channelId, guildId, year ?? null, since.getTime(), until.getTime())
+    .bind(channelId, guildId, year ?? null, since.getTime(), until.getTime(), userId ?? null)
     .run();
 }
 
@@ -69,43 +80,69 @@ const trimmed = (m, channelId) => ({
   reactions: reactionCount(m) ? [{ count: reactionCount(m) }] : [],
 });
 
+const sizeOf = (object) => Object.keys(object).length;
+
+// Counts are kept per channel, so a channel made private mid-read can be left out completely.
 function addPage(state, page, channelId, job, ranges) {
+  const keep = Math.max(KEPT_PER_MONTH, Math.ceil(SAMPLE_SIZE / ranges.length));
   for (const m of page) {
     const time = new Date(m.timestamp).getTime();
     if (m.author?.bot || time < job.since || time >= job.until) continue;
     const month = ranges.findIndex((r) => time < r.end);
-    state.total++;
-    state.months[month]++;
-    const person = (state.people[m.author?.id ?? authorName(m)] ??= [authorName(m), 0]);
-    person[1]++;
-    state.channels[channelId] = (state.channels[channelId] ?? 0) + 1;
+    const channel = (state.channels[channelId] ??= { total: 0, months: ranges.map(() => 0), people: {}, emoji: {} });
+    channel.total++;
+    channel.months[month]++;
+    const id = m.author?.id ?? authorName(m);
+    if (channel.people[id]) channel.people[id]++;
+    else if (state.peopleEntries < MAX_PEOPLE_ENTRIES && (state.names[id] || state.nameCount < MAX_PEOPLE)) {
+      if (!state.names[id]) {
+        state.names[id] = authorName(m).slice(0, 40);
+        state.nameCount++;
+      }
+      channel.people[id] = 1;
+      state.peopleEntries++;
+    } else state.tooManyPeople = true;
     const emoji = new Map();
     countEmoji(m, emoji);
-    for (const [key, n] of emoji) state.emoji[key] = (state.emoji[key] ?? 0) + n;
+    for (const [key, n] of emoji) {
+      if (channel.emoji[key]) channel.emoji[key] += n;
+      else if (state.emojiEntries < MAX_EMOJI_ENTRIES) {
+        channel.emoji[key] = n;
+        state.emojiEntries++;
+      }
+    }
     state.kept[month].push(trimmed(m, channelId));
   }
-  state.kept = state.kept.map((messages) => (messages.length > KEPT_PER_MONTH ? messages.sort(byWorth).slice(0, KEPT_PER_MONTH) : messages));
+  state.kept = state.kept.map((messages) => (messages.length > keep ? messages.sort(byWorth).slice(0, keep) : messages));
 }
 
-/** What the recap needs, in the same shape as collectYear's result. */
+function addUp(counts) {
+  const sum = new Map();
+  for (const count of counts) for (const [key, n] of Object.entries(count)) sum.set(key, (sum.get(key) ?? 0) + n);
+  return sum;
+}
+
+/** What the recap needs, in the same shape as collectYear's result. Only channels that are still public count. */
 function finish(state, isPublic, stoppedEarly) {
-  const channels = topEntries(new Map(Object.entries(state.channels).filter(([id]) => isPublic(id))), 5);
-  const people = Object.values(state.people).sort((a, b) => b[1] - a[1]);
+  const open = Object.entries(state.channels).filter(([id]) => isPublic(id));
+  const skipped = state.skipped || open.length < sizeOf(state.channels);
+  const counts = open.map(([, c]) => c);
+  const people = addUp(counts.map((c) => c.people));
   return {
     messages: state.kept.flat().filter((m) => isPublic(m.channel_id)),
     totals: {
-      total: state.total,
-      months: state.months,
-      people: people.slice(0, 5),
-      peopleSeen: people.length,
-      everyoneSeen: !stoppedEarly && !state.skipped,
-      channels,
-      emoji: topEntries(new Map(Object.entries(state.emoji)), 5),
+      total: counts.reduce((sum, c) => sum + c.total, 0),
+      months: state.kept.map((_, i) => counts.reduce((sum, c) => sum + c.months[i], 0)),
+      people: topEntries(people, 5).map(([id, n]) => [state.names[id], n]),
+      peopleSeen: people.size,
+      everyoneSeen: !stoppedEarly && !skipped && !state.tooManyPeople,
+      channels: topEntries(open.map(([id, c]) => [id, c.total]), 5),
+      emoji: topEntries(addUp(counts.map((c) => c.emoji)), 5),
     },
-    complete: !stoppedEarly && !state.skipped,
+    complete: !stoppedEarly && !skipped,
     note: stoppedEarly
       ? "*Partial recap: there were too many messages to read them all.*"
-      : state.skipped
+      : skipped
         ? "*Partial recap: some public channels couldn't be read.*"
         : "",
   };
@@ -120,7 +157,7 @@ function finish(state, isPublic, stoppedEarly) {
  */
 export async function continueRead(env, { now = Date.now() } = {}) {
   if (!env.DB) return null;
-  await ensureTable(env);
+  await ensureReadsTable(env);
   const seconds = Math.floor(now / 1000);
   const job = await env.DB.prepare(
     `UPDATE yearly_wrapped_reads SET claimed_at = ?, attempts = attempts + 1
@@ -167,15 +204,23 @@ export async function continueRead(env, { now = Date.now() } = {}) {
     isPublic = (id) => open.includes(id);
     state ??= {
       queue: open.map((id) => ({ id, before: snowflakeAt(job.until) })),
-      pages: 0, total: 0, skipped: false, people: {}, channels: {}, emoji: {},
-      months: ranges.map(() => 0),
+      pages: 0, skipped: false, channels: {}, names: {}, nameCount: 0, peopleEntries: 0, emojiEntries: 0,
       kept: ranges.map(() => []),
     };
     const readable = state.queue.filter((c) => isPublic(c.id));
     if (readable.length < state.queue.length) state.skipped = true;
     state.queue = readable;
 
+    const saveEvery = job.attempts > 1 ? 1 : SAVE_EVERY;
+    let unsaved = 0;
     while (state.queue.length && state.pages < MAX_PAGES) {
+      if (unsaved >= saveEvery) {
+        const { meta } = await env.DB.prepare(`UPDATE yearly_wrapped_reads SET state = ?, attempts = 0 ${mine}`)
+          .bind(JSON.stringify(state), job.channel_id, seconds)
+          .run();
+        if (!meta?.changes) return { job }; // replaced by a newer request
+        unsaved = 0;
+      }
       const channel = state.queue[0];
       let page;
       try {
@@ -192,6 +237,7 @@ export async function continueRead(env, { now = Date.now() } = {}) {
       }
       progressed = true;
       state.pages++;
+      unsaved++;
       channel.tries = 0;
       addPage(state, page, channel.id, job, ranges);
       if (page.length < 100 || new Date(page.at(-1).timestamp) < since) state.queue.shift();

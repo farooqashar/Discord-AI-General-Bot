@@ -13,7 +13,7 @@ import {
   splitMessage,
 } from "../discord.js";
 import { computeStats } from "./stats.js";
-import { continueRead, readInProgress, readMinutes, startRead } from "./yearly-read.js";
+import { continueRead, ensureReadsTable, readInProgress, readMinutes, startRead } from "./yearly-read.js";
 import { collectYear, monthRanges } from "./yearly-search.js";
 
 // Safety limits for AI text and quotes. The AI is asked for less than this, so
@@ -153,12 +153,12 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
  * Build the recap now if it fits in one run ({ text }). Otherwise queue it to be
  * read in the background and posted in `channelId` ({ background }).
  */
-async function buildOrQueue(env, { guildId, year, channelId }) {
+async function buildOrQueue(env, { guildId, year, channelId, userId }) {
   const { since, until } = periodOf(year);
   const ranges = monthRanges(since, until, zoneOf(env, year));
   const data = await collectYear(env, { guildId, since, until, ranges, allowBackground: Boolean(env.DB) });
   if (!data.background) return { text: await formatRecap(env, { guildId, year, since, until, data }) };
-  await startRead(env, { channelId, guildId, year, since, until });
+  await startRead(env, { channelId, guildId, year, since, until, userId });
   return { background: data.background };
 }
 
@@ -291,7 +291,7 @@ export async function yearlyWrapped(interaction, env) {
     return;
   }
 
-  const { text, background } = await buildOrQueue(env, { guildId, year, channelId });
+  const { text, background } = await buildOrQueue(env, { guildId, year, channelId, userId: invokingUser(interaction)?.id });
   if (background) {
     await reply(
       comingSoon(channelId, background) +
@@ -308,10 +308,13 @@ export async function yearlyWrapped(interaction, env) {
 export async function postDueYearlyWrapped(env, { now = Date.now() } = {}) {
   if (!env.DB) return 0;
   await ensureTable(env);
+  await ensureReadsTable(env);
+  // A recap that comes due while the server is still being read for another one waits its turn.
   const row = await env.DB.prepare(
     `DELETE FROM yearly_wrapped_schedules
      WHERE channel_id = (
-       SELECT channel_id FROM yearly_wrapped_schedules WHERE send_at <= ? ORDER BY send_at, channel_id LIMIT 1
+       SELECT channel_id FROM yearly_wrapped_schedules WHERE send_at <= ? AND guild_id NOT IN (SELECT guild_id FROM yearly_wrapped_reads)
+       ORDER BY send_at, channel_id LIMIT 1
      )
      RETURNING channel_id, guild_id, year`,
   )
@@ -336,7 +339,9 @@ export async function continueYearlyWrapped(env) {
   try {
     if (data) {
       const { channel_id, guild_id: guildId, year } = job;
-      const text = await formatRecap(env, { guildId, year, since: new Date(job.since), until: new Date(job.until), data });
+      // Counts against the same daily AI limits as if the command had built it right away.
+      const callEnv = job.created_by ? { ...env, aiUsage: { userId: job.created_by, guildId } } : env;
+      const text = await formatRecap(callEnv, { guildId, year, since: new Date(job.since), until: new Date(job.until), data });
       await postRecap(env, channel_id, text);
     } else if (failed) {
       await postRecap(env, job.channel_id, "😕 I couldn't finish reading the messages for Yearly Wrapped. Please try `/yearly-wrapped` again later.");

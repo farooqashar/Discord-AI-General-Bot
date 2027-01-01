@@ -200,6 +200,25 @@ test("mentions become names, in the speaker and in the text", () => {
 
 // --- syncing ---
 
+test("sync catches up in order when more than 100 messages are new", async () => {
+  const db = fakeDb();
+  db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "1000" });
+  const all = Array.from({ length: 150 }, (_, i) => msg(String(1150 - i), `"quote ${1150 - i}" - Sunny`));
+  mock([
+    ["after=", (url) => {
+      const after = Number(new URL(url).searchParams.get("after"));
+      return all.filter((m) => Number(m.id) > after).slice(-100);
+    }],
+    ["/channels/q/messages?limit=100", () => all.slice(0, 100)],
+    ...publicChannel(),
+  ]);
+  await syncQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.books.get("g").last_message_id, "1100");
+  await syncQuoteBook({ DB: db }, db.books.get("g"));
+  assert.equal(db.books.get("g").last_message_id, "1150");
+  assert.equal(db.quotes.size, 150);
+});
+
 test("sync saves new quotes and never pins anything", async () => {
   const db = fakeDb();
   db.books.set("g", { guild_id: "g", channel_id: "q", last_message_id: "10" });
