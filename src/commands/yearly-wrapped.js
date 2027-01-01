@@ -8,9 +8,18 @@ import {
   editOriginal,
   getOption,
   invokingUser,
+  replyWithText,
   sendChannelMessage,
+  splitMessage,
 } from "../discord.js";
 import { computeStats, fetchServerMessages } from "./stats.js";
+
+// Safety limits for AI text and quotes. The AI is asked for less than this, so
+// its lines normally fit whole; quotes longer than this end in "…" and a link.
+const HEADLINE_MAX = 150;
+const SUMMARY_MAX = 600;
+const HIGHLIGHT_MAX = 250;
+const QUOTE_MAX = 300;
 
 const SCHEMA = {
   type: "object",
@@ -69,9 +78,13 @@ If only a date is given, use 6:00 PM on that date. A date without a year means i
   return sendAt;
 }
 
+/** One line of text within `limit`, cut between words rather than through a word, link or emoji. */
 const short = (text, limit) => {
   const trimmed = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
-  return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
+  if (trimmed.length <= limit) return trimmed;
+  const space = trimmed.lastIndexOf(" ", limit - 1);
+  const cut = trimmed.slice(0, space > limit / 2 ? space : limit - 1);
+  return `${cut.replace(/[\uD800-\uDBFF]$/, "")}…`; // never leave half an emoji
 };
 const count = (n) => n.toLocaleString("en-US");
 const reactions = (m) => (m.reactions ?? []).reduce((sum, r) => sum + (r.count ?? 0), 0);
@@ -115,6 +128,7 @@ async function recap(env, period, sample, monthFormat) {
   }
 }
 
+/** Build the recap text. It can be longer than one Discord message, so split it when sending. */
 export async function buildYearlyWrapped(env, { guildId, year }) {
   const timeZone = year == null ? env.TIMEZONE || "America/New_York" : "UTC";
   const now = new Date();
@@ -146,9 +160,9 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   const busiestMonth = [...months].sort((a, b) => b[1].length - a[1].length)[0][0];
   const sample = sampleMonths(months);
   const pick = await recap(env, period, sample, monthFormat);
-  const headline = short(pick.headline, 80);
-  const summary = short(pick.summary, 300);
-  const highlights = Array.isArray(pick.highlights) ? pick.highlights.slice(0, 3).map((h) => short(h, 100)).filter(Boolean) : [];
+  const headline = short(pick.headline, HEADLINE_MAX);
+  const summary = short(pick.summary, SUMMARY_MAX);
+  const highlights = Array.isArray(pick.highlights) ? pick.highlights.slice(0, 3).map((h) => short(h, HIGHLIGHT_MAX)).filter(Boolean) : [];
 
   const lines = [title];
   if (headline) lines.push(`**${headline}**`);
@@ -162,7 +176,7 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
     `📅 **Busiest month:** ${busiestMonth}`,
   );
   const link = (m) => `https://discord.com/channels/${guildId}/${m.channel_id}/${m.id}`;
-  const quote = (m) => `"${short(m.content, 70) || "(attachment)"}" · ${short(authorName(m), 40)}`;
+  const quote = (m) => `"${short(m.content, QUOTE_MAX) || "(attachment)"}" · ${short(authorName(m), 40)}`;
   if (stats.mostReacted) {
     const { message, reactions } = stats.mostReacted;
     lines.push(`⭐ **Most reacted:** ${quote(message)} (${count(reactions)}) <${link(message)}>`);
@@ -173,7 +187,13 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   }
   if (stats.emoji.length) lines.push(`**Top emoji:** ${stats.emoji[0][0]}`);
   if (note) lines.push(note);
-  return lines.join("\n").slice(0, 1990);
+  return lines.join("\n");
+}
+
+async function postRecap(env, channelId, text) {
+  for (const content of splitMessage(text)) {
+    await sendChannelMessage(env, channelId, { content, allowed_mentions: NO_MENTIONS });
+  }
 }
 
 export async function yearlyWrapped(interaction, env) {
@@ -212,10 +232,10 @@ export async function yearlyWrapped(interaction, env) {
 
   const content = await buildYearlyWrapped(env, { guildId, year });
   if (postElsewhere) {
-    await sendChannelMessage(env, channelId, { content, allowed_mentions: NO_MENTIONS });
+    await postRecap(env, channelId, content);
     await reply(`🎁 Posted Yearly Wrapped in <#${channelId}>.`);
   } else {
-    await reply(content);
+    await replyWithText(env, interaction, content);
   }
 }
 
@@ -235,7 +255,7 @@ export async function postDueYearlyWrapped(env, { now = Date.now() } = {}) {
 
   try {
     const content = await buildYearlyWrapped(env, { guildId: row.guild_id, year: row.year });
-    await sendChannelMessage(env, row.channel_id, { content, allowed_mentions: NO_MENTIONS });
+    await postRecap(env, row.channel_id, content);
   } catch (err) {
     console.error(`Scheduled Yearly Wrapped for ${row.channel_id} failed:`, err);
   }

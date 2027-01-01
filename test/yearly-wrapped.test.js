@@ -136,13 +136,75 @@ test("AI failure leaves the stats recap usable", async (t) => {
   assert.doesNotMatch(content, /Unavailable|Highlights|Funniest/);
 });
 
+test("messages, highlights and summaries that used to be clipped are shown whole", async (t) => {
+  const words = (n) => Array.from({ length: n }, (_, i) => `word${i}`).join(" ");
+  const quote = words(30);
+  const summary = words(50);
+  const highlight = words(20);
+  mockServer(t, {
+    general: [message("1", Date.now() - 60000, quote, "ashar", { reactions: [{ count: 5, emoji: { name: "😂" } }] })],
+    ai: () => ({ headline: "Hi", summary, highlights: [highlight], funniest_index: -1 }),
+  });
+  const lines = (await buildYearlyWrapped(env, server)).split("\n");
+  assert.ok(lines.includes(summary));
+  assert.ok(lines.includes(`• ${highlight}`));
+  assert.ok(lines.some((line) => line.includes(`"${quote}"`)));
+});
+
+test("a very long quote is cut between words, never through a custom emoji", async (t) => {
+  const emoji = "<:party:123456789012345678>";
+  mockServer(t, {
+    general: [message("1", Date.now() - 60000, `${emoji} `.repeat(40), "ashar", { reactions: [{ count: 1, emoji: { name: "😂" } }] })],
+    ai: () => ({ funniest_index: -1 }),
+  });
+  const line = (await buildYearlyWrapped(env, server)).split("\n").find((l) => l.includes("Most reacted"));
+  const quoted = line.match(/"(.*)…"/)[1];
+  assert.ok(quoted.split(" ").every((word) => word === emoji));
+});
+
+test("a recap over Discord's limit is sent in full as several messages, by reply, channel and schedule", async (t) => {
+  const long = (letter) => `${letter.repeat(9)} `.repeat(200);
+  const db = scheduleDb(t);
+  const runtime = { ...env, DB: db };
+  const now = Date.now();
+  const calls = mockServer(t, {
+    general: [
+      message("1", now - 60000, long("x"), "ashar", { reactions: [{ count: 5, emoji: { name: "😂" } }] }),
+      message("2", now - 61000, long("y"), "sunny"),
+    ],
+    ai: () => ({ headline: long("h"), summary: long("s"), highlights: Array(3).fill(long("c")), funniest_index: 1 }),
+  });
+  const full = (await buildYearlyWrapped(env, server)).replace(/\s+/g, " ");
+  const sent = () => calls.splice(0).filter((c) => c.hostname === "discord.com" && c.method !== "GET");
+  const check = (writes) => {
+    assert.ok(writes.length > 1);
+    assert.ok(writes.every((c) => c.body.content.length <= 2000));
+    assert.ok(writes.every((c) => c.body.allowed_mentions.parse.length === 0));
+    assert.equal(writes.map((c) => c.body.content).join(" ").replace(/\s+/g, " "), full);
+  };
+  sent();
+
+  await yearlyWrapped(interaction(), env);
+  check(sent());
+
+  await yearlyWrapped(interaction([{ name: "channel", value: "news" }], MANAGE), env);
+  const posted = sent();
+  assert.match(posted.pop().body.content, /Posted Yearly Wrapped/);
+  check(posted);
+
+  await postDueYearlyWrapped(runtime, { now });
+  db.sqlite.prepare("INSERT INTO yearly_wrapped_schedules (channel_id, guild_id, send_at) VALUES (?, ?, ?)").run("news", "g", Math.floor(now / 1000));
+  assert.equal(await postDueYearlyWrapped(runtime, { now }), 1);
+  check(sent());
+});
+
 test("oversized AI output is shortened and a most-reacted pick isn't linked twice", async (t) => {
   mockServer(t, {
     general: [message("1", Date.now() - 60000, "The best joke", "ashar", { reactions: [{ count: 5, emoji: { name: "😂" } }] })],
     ai: () => ({ headline: "A".repeat(2000), summary: "B".repeat(2000), highlights: Array(4).fill("C".repeat(2000)), funniest_index: 0 }),
   });
   const content = await buildYearlyWrapped(env, server);
-  assert.ok(content.length <= 1990);
+  assert.ok(content.split("\n").every((line) => line.length <= 700));
   assert.match(content, /Most reacted:\*\*.*https:\/\/discord\.com\/channels\/g\/general\/1/);
   assert.doesNotMatch(content, /Funniest/);
   assert.equal(content.split("\n").filter((line) => line.startsWith("• ")).length, 3);
