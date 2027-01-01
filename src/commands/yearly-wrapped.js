@@ -172,7 +172,7 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   if (summary) lines.push(summary);
   if (highlights.length) lines.push("**Highlights**", ...highlights.map((h) => `• ${h}`));
   // With only a sample of the messages, there may be people we didn't see.
-  const people = totals ? `**${count(totals.peopleSeen)}+** people` : `**${count(stats.peopleCount)}** ${stats.peopleCount === 1 ? "person" : "people"}`;
+  const people = totals && !totals.everyoneSeen ? `**${count(totals.peopleSeen)}+** people` : `**${count(stats.peopleCount)}** ${stats.peopleCount === 1 ? "person" : "people"}`;
   lines.push("", `💬 **${count(stats.total)}** ${stats.total === 1 ? "message" : "messages"}${messages.length ? ` from ${people}` : ""}`);
   if (stats.people.length) lines.push(`🏆 **Top contributors:** ${stats.people.slice(0, 3).map(([name, n]) => `${short(name, 40)} (${count(n)})`).join(", ")}`);
   if (stats.channels.length) lines.push(`📍 **Busiest channels:** ${stats.channels.slice(0, 3).map(([id, n]) => `<#${id}> (${count(n)})`).join(", ")}`);
@@ -180,13 +180,16 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   // A partial scan would make the months it missed look silent.
   if (complete && monthTotals.filter(Boolean).length > 1) {
     const label = new Intl.DateTimeFormat("en-US", { timeZone, month: "short", ...(year == null ? { year: "numeric" } : {}) });
-    lines.push(`📈 **By month:** ${ranges.map(({ start }, i) => `${label.format(new Date(start))}: ${count(monthTotals[i])}`).join(" · ")}`);
+    lines.push(`📈 **By month:** ${ranges
+      .map(({ start }, i) => `${label.format(new Date(start))}: ${count(monthTotals[i])}`)
+      .slice(monthTotals.findIndex(Boolean)) // skip the months before the server got going
+      .join(" · ")}`);
   }
   const link = (m) => `https://discord.com/channels/${guildId}/${m.channel_id}/${m.id}`;
   const quote = (m) => `"${short(m.content, QUOTE_MAX) || "(attachment)"}" · ${short(authorName(m), 40)}`;
   if (stats.mostReacted) {
     const { message, reactions } = stats.mostReacted;
-    lines.push(`⭐ **Most reacted:** ${quote(message)} (${count(reactions)}) <${link(message)}>`);
+    lines.push(`⭐ **Most reacted${totals ? " in the sample" : ""}:** ${quote(message)} (${count(reactions)}) <${link(message)}>`);
   }
   const funniest = Number.isInteger(pick.funniest_index) && sample[pick.funniest_index];
   if (funniest && funniest.id !== stats.mostReacted?.message.id) {

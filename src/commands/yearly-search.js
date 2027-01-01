@@ -7,7 +7,7 @@
 // Quotes, reactions and emoji then come from messages sampled in every month.
 
 import { authorName, discordApi } from "../discord.js";
-import { fetchServerMessages, publicTextChannels, snowflakeAt } from "./stats.js";
+import { fetchServerMessages, publicTextChannels, snowflakeAt, snowflakeTime } from "./stats.js";
 
 // Requests this file may make, retries included. The other 8 are left for the
 // AI call and for posting the recap.
@@ -18,7 +18,12 @@ const TOTALS_TIME_BUDGET_MS = 10000;
 // A full read needs about one request per 100 messages plus one per channel.
 const FULL_READ_MAX_PAGES = 25;
 const MAX_SEARCH_CHANNELS = 500; // Discord's limit for one search
-const TOP_CHANNELS = 5;
+// Later steps stop in turn, so each still gets some time on a slow day.
+const CHANNELS_TIME_BUDGET_MS = 12500;
+const PAGES_TIME_BUDGET_MS = 15500;
+const TOP_CHANNELS = 3;
+const MAX_CHANNEL_SEARCHES = 14;
+const MAX_SAMPLE_PAGES = 16;
 const TOP_PEOPLE = 6;
 // Searches go one at a time: when Discord rate limits one, the others would only
 // use up requests retrying alongside it.
@@ -46,6 +51,59 @@ async function mapLimit(items, limit, fn) {
   const failed = results.find((r) => r.status === "rejected");
   if (failed) throw failed.reason;
   return out;
+}
+
+/**
+ * The busiest channels with their exact totals, as [id, total] pairs. One search
+ * can count several channels together, so this keeps halving the biggest group
+ * until the top three are single channels: far fewer searches than one each, and
+ * no channel can be missed. If the searches run out, it returns only the channels
+ * already known to beat everything that is still grouped.
+ */
+export async function rankChannels(ids, total, maxSearches, countTogether) {
+  let groups = [{ ids, total }];
+  for (let searches = 0; ; searches++) {
+    groups = groups.filter((g) => g.total > 0).sort((a, b) => b.total - a.total || a.ids.length - b.ids.length);
+    const split = groups.slice(0, TOP_CHANNELS).find((g) => g.ids.length > 1);
+    if (!split || searches >= maxSearches) break;
+    const half = Math.ceil(split.ids.length / 2);
+    const first = split.ids.slice(0, half);
+    const counted = await countTogether(first);
+    if (counted === null) break;
+    const firstTotal = Math.min(counted, split.total);
+    groups = groups.filter((g) => g !== split);
+    groups.push({ ids: first, total: firstTotal }, { ids: split.ids.slice(half), total: split.total - firstTotal });
+  }
+  const unresolved = groups.findIndex((g) => g.ids.length > 1);
+  return groups.slice(0, unresolved < 0 ? undefined : unresolved).map((g) => [g.ids[0], g.total]);
+}
+
+/**
+ * Where to read `count` pages of messages: at least one in each month if there
+ * are enough, the rest where most messages are, in channels by their share.
+ */
+export function samplePlaces(months, channels, count) {
+  if (!months.length || !channels.length || count <= 0) return [];
+  const give = (weights, n, atLeastOne) => {
+    const given = weights.map(() => 0);
+    for (let i = 0; i < n; i++) {
+      const score = (j) => (atLeastOne && !given[j] ? Infinity : weights[j] / (given[j] + 1));
+      given[weights.reduce((best, _, j) => (score(j) > score(best) ? j : best), 0)]++;
+    }
+    return given;
+  };
+  const perMonth = give(months.map((m) => m.total), count, true);
+  const times = months.flatMap((m, i) =>
+    Array.from({ length: perMonth[i] }, (_, k) => m.start + ((k + 0.5) / perMonth[i]) * (m.end - m.start)));
+  // Hand out channels one page at a time, so each channel's pages spread over the period.
+  const used = channels.map(() => 0);
+  return times.map((time, i) => {
+    const share = channels.reduce((sum, [, n]) => sum + n, 0);
+    const owed = (j) => ((i + 1) * channels[j][1]) / share - used[j];
+    const pick = channels.reduce((best, _, j) => (owed(j) > owed(best) ? j : best), 0);
+    used[pick]++;
+    return { channelId: channels[pick][0], time };
+  });
 }
 
 /** When a month starts (midnight on the 1st) in a time zone. */
@@ -163,7 +221,9 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
     const budgetMs = TOTALS_TIME_BUDGET_MS;
     const everything = await search({ start: since.getTime(), end: until.getTime(), humansOnly: false, budgetMs });
     if (everything.total_results / 100 + ids.length <= FULL_READ_MAX_PAGES) return await readEverything();
+    const created = /^\d+$/.test(guild.id) ? snowflakeTime(guild.id) : 0;
     months = await mapLimit(ranges, 1, async (range) => {
+      if (range.end <= created) return { ...range, total: 0, hits: [] }; // the server didn't exist yet
       const result = await search({ ...range, limit: 25, budgetMs });
       if (result.doing_deep_historical_index) indexing = true;
       return { ...range, total: result.total_results, hits: (result.messages ?? []).flat() };
@@ -189,15 +249,30 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
     }
   }
 
-  // Search results leave out reactions, so also read one page from the middle
-  // of each month, in the channel that seems busiest then.
-  const pages = await mapLimit(months.filter((m) => m.hits.length), PAGES_AT_ONCE, async (month) => {
-    const seen = new Map();
-    for (const m of month.hits) bump(seen, m.channel_id, 1);
-    const [channelId] = topKeys(seen, 1);
-    const around = snowflakeAt((month.start + month.end) / 2);
+  const period = { start: since.getTime(), end: until.getTime() };
+  const countOf = async (filter, budgetMs) => {
     try {
-      const page = await api(`/channels/${channelId}/messages?limit=100&around=${around}`);
+      return (await search({ ...period, ...filter, budgetMs })).total_results;
+    } catch (err) {
+      console.warn("Skipped a yearly total:", err.message);
+      return null;
+    }
+  };
+  const total = months.reduce((sum, m) => sum + m.total, 0);
+  const active = months.filter((m) => m.total > 0);
+
+  // Leave requests for counting people and for at least one page per month.
+  const channelSearches = Math.min(MAX_CHANNEL_SEARCHES, REQUEST_BUDGET - used - TOP_PEOPLE - active.length);
+  const byGuess = topKeys(new Map([...ids.map((id) => [id, 0]), ...channelGuess]), ids.length);
+  const channelTotals = await rankChannels(byGuess, total, channelSearches, (channelIds) => countOf({ channelIds }, CHANNELS_TIME_BUDGET_MS));
+
+  // Search results leave out reactions, so also read pages of messages from
+  // across the period, in the busiest channels, with the requests to spare.
+  const pageCount = Math.min(MAX_SAMPLE_PAGES, REQUEST_BUDGET - used - TOP_PEOPLE - 2);
+  const places = samplePlaces(active, channelTotals.length ? channelTotals : [...channelGuess], pageCount);
+  const pages = await mapLimit(places, PAGES_AT_ONCE, async ({ channelId, time }) => {
+    try {
+      const page = await api(`/channels/${channelId}/messages?limit=100&around=${snowflakeAt(time)}`, PAGES_TIME_BUDGET_MS);
       return page.map((m) => ({ ...m, channel_id: m.channel_id ?? channelId })).filter(usable);
     } catch (err) {
       console.warn(`Couldn't sample channel ${channelId} for the yearly recap:`, err.message);
@@ -220,34 +295,24 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
     }
   }
 
-  // Exact totals for the channels and people that look busiest in the sample.
-  const period = { start: since.getTime(), end: until.getTime() };
-  const countOf = async (filter) => {
-    try {
-      return (await search({ ...period, ...filter })).total_results;
-    } catch (err) {
-      console.warn("Skipped a yearly total:", err.message);
-      return null;
-    }
-  };
-  const likelyChannels = topKeys(new Map([...ids.map((id) => [id, 0]), ...channelGuess]), TOP_CHANNELS);
-  const rank = async (keys, filterFor, nameOf = (key) => key) => {
-    const counts = await mapLimit(keys, 1, (key) => countOf(filterFor(key)));
-    // Without one of the likely top three, the ranking could name the wrong winner, so show none.
-    if (counts.slice(0, 3).includes(null)) return [];
-    return keys.map((key, i) => [nameOf(key), counts[i]]).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
-  };
-  const people = await rank(topKeys(peopleGuess, TOP_PEOPLE), (id) => ({ authorId: id }), (id) => names.get(id));
-  const busiest = await rank(likelyChannels, (id) => ({ channelIds: [id] }));
+  // Exact totals for the people who look busiest in the sample.
+  const likely = topKeys(peopleGuess, TOP_PEOPLE);
+  const counts = await mapLimit(likely, 1, (authorId) => countOf({ authorId }));
+  // Without one of the likely top three, the ranking could name the wrong winner, so show none.
+  const people = counts.slice(0, 3).includes(null)
+    ? []
+    : likely.map((id, i) => [names.get(id), counts[i]]).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
 
   return {
     messages,
     totals: {
-      total: months.reduce((sum, m) => sum + m.total, 0),
+      total,
       months: months.map((m) => m.total),
       people,
-      channels: busiest,
+      channels: channelTotals,
       peopleSeen: names.size,
+      // Nobody is missing if the people counted account for every message.
+      everyoneSeen: counts.length === names.size && !counts.includes(null) && counts.reduce((sum, n) => sum + n, 0) >= total,
     },
     complete: !indexing,
     note: indexing
