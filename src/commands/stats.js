@@ -42,8 +42,22 @@ const STOPWORDS = new Set(
 const CUSTOM_EMOJI = /<a?:\w+:\d+>/g;
 const UNICODE_EMOJI = /\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic})*/gu;
 
-const top = (counts, n) => [...counts].sort((a, b) => b[1] - a[1]).slice(0, n);
+export const topEntries = (counts, n) => [...counts].sort((a, b) => b[1] - a[1]).slice(0, n);
 const bump = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
+
+/** How many reactions a message has, all emoji together. */
+export const reactionCount = (m) => (m.reactions ?? []).reduce((sum, r) => sum + (r.count ?? 0), 0);
+
+/** Add a message's emoji, in its text and as reactions, to a Map of counts. */
+export function countEmoji(m, emoji) {
+  const text = m.content ?? "";
+  for (const e of text.match(CUSTOM_EMOJI) ?? []) bump(emoji, e);
+  for (const e of text.replace(CUSTOM_EMOJI, "").match(UNICODE_EMOJI) ?? []) bump(emoji, e);
+  for (const r of m.reactions ?? []) {
+    const key = r.emoji?.id ? `<${r.emoji.animated ? "a" : ""}:${r.emoji.name}:${r.emoji.id}>` : r.emoji?.name;
+    if (key) emoji.set(key, (emoji.get(key) ?? 0) + (r.count ?? 1));
+  }
+}
 const bar = (n, max) => "▰".repeat(Math.max(1, Math.round((n / max) * 8))).padEnd(8, "▱");
 
 /** Exact counts for a set of messages (oldest or newest first, doesn't matter). */
@@ -71,12 +85,7 @@ export function computeStats(messages, timeZone) {
 
     const text = m.content ?? "";
     links += (text.match(/https?:\/\//g) ?? []).length;
-    for (const e of text.match(CUSTOM_EMOJI) ?? []) bump(emoji, e);
-    for (const e of text.replace(CUSTOM_EMOJI, "").match(UNICODE_EMOJI) ?? []) bump(emoji, e);
-    for (const r of m.reactions ?? []) {
-      const key = r.emoji?.id ? `<${r.emoji.animated ? "a" : ""}:${r.emoji.name}:${r.emoji.id}>` : r.emoji?.name;
-      if (key) emoji.set(key, (emoji.get(key) ?? 0) + (r.count ?? 1));
-    }
+    countEmoji(m, emoji);
 
     const cleaned = text
       .toLowerCase()
@@ -88,7 +97,7 @@ export function computeStats(messages, timeZone) {
       if (word.length >= 3 && !STOPWORDS.has(word) && !/^\d+$/.test(word)) bump(words, word);
     }
 
-    const reactions = (m.reactions ?? []).reduce((sum, r) => sum + (r.count ?? 0), 0);
+    const reactions = reactionCount(m);
     if (reactions > 0 && (!mostReacted || reactions > mostReacted.reactions)) {
       mostReacted = { message: m, reactions };
     }
@@ -96,14 +105,14 @@ export function computeStats(messages, timeZone) {
 
   return {
     total: messages.length,
-    people: top(people, 5),
-    channels: top(channels, 5),
+    people: topEntries(people, 5),
+    channels: topEntries(channels, 5),
     channelCount: channels.size,
     peopleCount: people.size,
-    busiestDay: top(days, 1)[0]?.[0],
+    busiestDay: topEntries(days, 1)[0]?.[0],
     busiestHour: hours.indexOf(Math.max(...hours)),
-    words: top(words, 5),
-    emoji: top(emoji, 5),
+    words: topEntries(words, 5),
+    emoji: topEntries(emoji, 5),
     links,
     files,
     mostReacted,

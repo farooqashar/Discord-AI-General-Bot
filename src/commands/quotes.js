@@ -294,7 +294,11 @@ export async function syncQuoteBook(env, book) {
     console.warn(`Quote Book channel ${book.channel_id} in ${book.guild_id} is no longer public; skipping sync`);
     return { added: 0 };
   }
-  const recent = await discordApi(env, `/channels/${book.channel_id}/messages?limit=100`);
+  let recent = await discordApi(env, `/channels/${book.channel_id}/messages?limit=100`);
+  // More than one page is new: carry on from the last saved message instead, so nothing in between is skipped.
+  if (book.last_message_id && recent.length === 100 && BigInt(oldestId(recent)) > BigInt(book.last_message_id)) {
+    recent = await discordApi(env, `/channels/${book.channel_id}/messages?limit=100&after=${book.last_message_id}`);
+  }
   if (!recent.length) return { added: 0 };
 
   // Claim before the slow part so overlapping runs don't redo it.
