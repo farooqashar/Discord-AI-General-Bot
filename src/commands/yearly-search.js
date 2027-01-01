@@ -91,29 +91,32 @@ const topKeys = (map, n) => [...map].sort((a, b) => b[1] - a[1]).slice(0, n).map
 export async function collectYear(env, { guildId, since, until, ranges }) {
   const started = Date.now();
   let used = 0;
-  const api = (path, budgetMs = TIME_BUDGET_MS) => {
+  const outOfBudget = (message) => Object.assign(new Error(message), { outOfBudget: true });
+  const api = async (path, budgetMs = TIME_BUDGET_MS) => {
     const timeoutMs = started + budgetMs - Date.now();
-    if (timeoutMs <= 0) throw new Error("Ran out of time collecting the year");
+    if (timeoutMs <= 0) throw outOfBudget("Ran out of time collecting the year");
     return discordApi(env, path, {
       timeoutMs,
       onRequest: () => {
-        if (used >= REQUEST_BUDGET) throw new Error("Used up the requests for collecting the year");
+        if (used >= REQUEST_BUDGET) throw outOfBudget("Used up the requests for collecting the year");
         used++;
       },
     });
   };
 
-  const [guild, allChannels] = await Promise.all([api(`/guilds/${guildId}`), api(`/guilds/${guildId}/channels`)]);
+  const [guild, everyChannel] = await Promise.all([api(`/guilds/${guildId}`), api(`/guilds/${guildId}/channels`)]);
+  // The recap can be posted anywhere, so it never covers age-restricted channels.
+  const allChannels = everyChannel.filter((c) => !c.nsfw);
   const channels = publicTextChannels(guild, allChannels, since);
   const ids = channels.map((c) => c.id).slice(0, MAX_SEARCH_CHANNELS);
 
   const search = async ({ start, end, channelIds = ids, authorId, humansOnly = true, limit = 1, budgetMs }) => {
     const query = new URLSearchParams({
       limit: String(limit),
-      min_id: String(BigInt(snowflakeAt(start)) - 1n), // "after this ID", so step back one
       max_id: snowflakeAt(end),
-      include_nsfw: "true", // the same public channels a full read covers
     });
+    const first = BigInt(snowflakeAt(start));
+    if (first > 0n) query.set("min_id", String(first - 1n)); // "after this ID", so step back one; 2015 starts at ID 0
     for (const id of channelIds) query.append("channel_id", id);
     if (authorId) query.append("author_id", authorId);
     if (humansOnly) query.append("author_type", "user");
@@ -137,7 +140,7 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
       since,
       until: cursorUntil,
       server: { guild, channels: allChannels },
-      maxPages: Math.min(30, REQUEST_BUDGET - 2 - used),
+      request: (path) => api(path), // retries count against the budget, so the reply always gets through
       timeBudgetMs: started + TIME_BUDGET_MS - Date.now(),
     });
     const note = result.stoppedEarly
@@ -249,6 +252,8 @@ export async function collectYear(env, { guildId, since, until, ranges }) {
     complete: !indexing,
     note: indexing
       ? "*Discord is still indexing older messages, so these totals may be low.*"
-      : `*Totals cover the whole period. Quotes, reactions and emoji come from a sample of ${messages.length.toLocaleString("en-US")} messages.*`,
+      : !messages.length
+        ? "*Totals cover the whole period, but no messages could be sampled for quotes.*"
+        : `*Totals cover the whole period. Quotes, reactions and emoji come from a sample of ${messages.length.toLocaleString("en-US")} messages.*`,
   };
 }

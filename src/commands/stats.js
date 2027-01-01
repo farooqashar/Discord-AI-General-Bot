@@ -247,15 +247,21 @@ export const publicTextChannels = (guild, channels, since) =>
 /**
  * Messages from every channel `member` can read (or, with no member, every
  * public channel), busiest-recently first, within the request budget.
- * Pass `server` ({ guild, channels }) if they're already loaded.
+ * Pass `server` ({ guild, channels }) if they're already loaded, and `request`
+ * to send requests another way; it ends the scan early by throwing an error
+ * with `outOfBudget` set.
  */
 export async function fetchServerMessages(
   env,
-  { guildId, member, since, until, server, maxPages = SERVER_PAGE_BUDGET, timeBudgetMs = SERVER_TIME_BUDGET_MS },
+  {
+    guildId, member, since, until, server,
+    request = (path) => discordApi(env, path),
+    timeBudgetMs = SERVER_TIME_BUDGET_MS,
+  },
 ) {
   const { guild, channels } = server ?? await Promise.all([
-    discordApi(env, `/guilds/${guildId}`),
-    discordApi(env, `/guilds/${guildId}/channels`),
+    request(`/guilds/${guildId}`),
+    request(`/guilds/${guildId}/channels`),
   ]).then(([guild, channels]) => ({ guild, channels }));
   const base = member && basePermissions(guild, member);
   const readable = member ? (c) => canRead(channelPermissions(member, guildId, c, base)) : (c) => isPublicChannel(guild, c);
@@ -269,7 +275,7 @@ export async function fetchServerMessages(
   let failed = 0;
   let stoppedEarly = false;
   const outOfBudget = () =>
-    pages >= maxPages || messages.length >= SERVER_MAX_MESSAGES || Date.now() - started > timeBudgetMs;
+    pages >= SERVER_PAGE_BUDGET || messages.length >= SERVER_MAX_MESSAGES || Date.now() - started > timeBudgetMs;
   for (const channel of candidates) {
     if (outOfBudget()) {
       stoppedEarly = true;
@@ -283,10 +289,7 @@ export async function fetchServerMessages(
           break;
         }
         pages++;
-        const page = await discordApi(
-          env,
-          `/channels/${channel.id}/messages?limit=100${before ? `&before=${before}` : ""}`,
-        );
+        const page = await request(`/channels/${channel.id}/messages?limit=100${before ? `&before=${before}` : ""}`);
         const recent = page.filter((m) => new Date(m.timestamp) >= since);
         messages.push(...recent.map((m) => ({ ...m, channel_id: m.channel_id ?? channel.id })));
         if (recent.length < page.length || page.length < 100) break;
@@ -298,7 +301,7 @@ export async function fetchServerMessages(
       // keep whatever was already counted.
       if (err.status === 403) {
         unreadable++;
-      } else if (/too many subrequests/i.test(err.message)) {
+      } else if (err.outOfBudget || /too many subrequests/i.test(err.message)) {
         console.warn("Hit the request limit while reading channels; using what was read so far");
         stoppedEarly = true;
         break;

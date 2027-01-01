@@ -49,6 +49,7 @@ function mockServer(t, { general = [], news = [], ai, page, post, search } = {})
       return Response.json([
         { id: "general", type: 0, last_message_id: latest },
         { id: "news", type: 5, last_message_id: snowAt(now + 1) },
+        { id: "adults", type: 0, last_message_id: latest, nsfw: true },
         { id: "staff", type: 0, last_message_id: latest, permission_overwrites: [{ id: "g", type: 0, deny: String(1n << 10n) }] },
       ]);
     }
@@ -101,7 +102,7 @@ test("the rolling recap covers the past 365 days of public human chat", async (t
   assert.match(content, /Top emoji:\*\* 😂/);
   assert.equal(new Set(prompt.messages.map((m) => m.month)).size, 2);
   assert.equal(prompt.messages.length, 4);
-  assert.ok(!calls.some((c) => c.pathname.includes("/channels/staff")));
+  assert.ok(!calls.some((c) => /channels\/(staff|adults)/.test(c.pathname)));
 });
 
 test("a calendar year starts at January 1 UTC and skips newer years at the Discord cursor", async (t) => {
@@ -263,7 +264,7 @@ test("a server too big to read gets whole-year totals from search and quotes fro
   assert.doesNotMatch(content, /Partial/);
   assert.equal(new Set(prompt.messages.map((m) => m.month)).size, 12);
   // Only public channels are ever searched, and bots are left out of every total shown.
-  assert.ok(queries.every((q) => q.getAll("channel_id").length && !q.getAll("channel_id").includes("staff")));
+  assert.ok(queries.every((q) => q.getAll("channel_id").length && !q.getAll("channel_id").some((id) => id === "staff" || id === "adults")));
   assert.ok(queries.slice(1).every((q) => q.get("author_type") === "user"));
   assert.ok(calls.length <= 45, `${calls.length} requests`);
 });
@@ -273,7 +274,10 @@ test("search results from threads or other channels are never quoted", async (t)
   let prompts = 0;
   const calls = mockServer(t, { ...big, ai: () => { prompts++; return { funniest_index: 0 }; } });
   const content = await buildYearlyWrapped(env, { ...server, year: 2024 });
-  assert.doesNotMatch(content, /secret|private-thread/);
+  assert.doesNotMatch(content, /secret|private-thread|0\+|Most reacted/);
+  // The totals are still worth showing.
+  assert.match(content, /\*\*12,000\*\* messages\n/);
+  assert.match(content, /By month:\*\* Jan: 1,000/);
   assert.ok(!calls.some((c) => c.pathname.includes("private-thread")));
   assert.equal(prompts, 0);
 });
@@ -307,6 +311,42 @@ test("rate limits can't push a big recap past Cloudflare's 50 requests", async (
   assert.ok(calls.length <= 50, `${calls.length} requests`);
   const reply = calls.find((c) => c.method === "PATCH").body.content;
   assert.match(reply, /\*\*12,000\*\* messages/);
+});
+
+test("a rate-limited fallback scan still leaves room to post the recap", async (t) => {
+  let n = 0;
+  let ids = Date.now();
+  const calls = mockServer(t, {
+    search: () => (++n === 1 ? Response.json({ total_results: 50000, messages: [] }) : Response.json({}, { status: 500 })),
+    page: () => null,
+    ai: () => ({ funniest_index: -1 }),
+  });
+  const serve = globalThis.fetch;
+  let odd = false;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const res = await serve(url, init);
+    if (!String(url).includes("/channels/general/messages")) return res;
+    if ((odd = !odd)) return Response.json({ retry_after: 0.001 }, { status: 429 });
+    return Response.json(Array.from({ length: 100 }, () => message(String(--ids), Date.now() - 60000, "hi")));
+  });
+  await yearlyWrapped(interaction(), env);
+  assert.ok(calls.length <= 50, `${calls.length} requests`);
+  const reply = calls.find((c) => c.method === "PATCH").body.content;
+  assert.match(reply, /\*\*[\d,]+\*\* messages/);
+  assert.match(reply, /Partial recap: the history scan stopped early/);
+});
+
+test("a 2015 recap never sends a negative search cursor", async (t) => {
+  const { queries, ...big } = bigServer();
+  mockServer(t, { ...big, search: (q) => {
+    const from = new URLSearchParams(q);
+    queries.push(q);
+    if (!from.has("min_id")) from.set("min_id", "0");
+    return big.search(from);
+  }, ai: () => ({ funniest_index: -1 }) });
+  const content = await buildYearlyWrapped(env, { ...server, year: 2015 });
+  assert.match(content, /\*\*12,000\*\* messages/);
+  assert.ok(queries.every((q) => !q.get("min_id")?.startsWith("-")));
 });
 
 test("months are split at local midnight, across clock changes", () => {

@@ -142,8 +142,8 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   const title = `🎁 **Yearly Wrapped** · ${period}`;
   const ranges = monthRanges(since, until, timeZone);
   const { messages, totals, note, complete } = await collectYear(env, { guildId, since, until, ranges });
-  if (!messages.length) {
-    const quiet = !complete || totals?.total ? "No messages found in the history scanned." : "A quiet year: no messages to wrap up.";
+  if (!messages.length && !totals?.total) {
+    const quiet = !complete ? "No messages found in the history scanned." : "A quiet year: no messages to wrap up.";
     return [title, quiet, note].filter(Boolean).join("\n");
   }
 
@@ -173,7 +173,7 @@ export async function buildYearlyWrapped(env, { guildId, year }) {
   if (highlights.length) lines.push("**Highlights**", ...highlights.map((h) => `• ${h}`));
   // With only a sample of the messages, there may be people we didn't see.
   const people = totals ? `**${count(totals.peopleSeen)}+** people` : `**${count(stats.peopleCount)}** ${stats.peopleCount === 1 ? "person" : "people"}`;
-  lines.push("", `💬 **${count(stats.total)}** ${stats.total === 1 ? "message" : "messages"} from ${people}`);
+  lines.push("", `💬 **${count(stats.total)}** ${stats.total === 1 ? "message" : "messages"}${messages.length ? ` from ${people}` : ""}`);
   if (stats.people.length) lines.push(`🏆 **Top contributors:** ${stats.people.slice(0, 3).map(([name, n]) => `${short(name, 40)} (${count(n)})`).join(", ")}`);
   if (stats.channels.length) lines.push(`📍 **Busiest channels:** ${stats.channels.slice(0, 3).map(([id, n]) => `<#${id}> (${count(n)})`).join(", ")}`);
   lines.push(`📅 **Busiest month:** ${busiestMonth}`);
