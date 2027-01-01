@@ -240,6 +240,11 @@ function canPostHere(interaction) {
   return (perms & (needed | (1n << 3n))) !== 0n;
 }
 
+/** Tells people a recap is on its way, so a long read doesn't look like nothing happened. */
+const comingSoon = (channelId, { total, pages }) =>
+  `⏳ Yearly Wrapped will post in <#${channelId}> ${pages ? `in about ${readMinutes(pages)} minutes` : "when it's ready, which can take a while"}. ` +
+  `I'm reading ${total ? `all ${count(total)} messages` : "every message"} first.`;
+
 async function postRecap(env, channelId, text) {
   for (const content of splitMessage(text)) {
     await sendChannelMessage(env, channelId, { content, allowed_mentions: NO_MENTIONS });
@@ -288,10 +293,8 @@ export async function yearlyWrapped(interaction, env) {
 
   const { text, background } = await buildOrQueue(env, { guildId, year, channelId });
   if (background) {
-    const { total, pages } = background;
     await reply(
-      `⏳ Reading ${total ? `all ${count(total)} messages` : "every message"} for Yearly Wrapped. ` +
-        `I'll post it in <#${channelId}> ${pages ? `in about ${readMinutes(pages)} minutes` : "when it's ready, which can take a while"}.` +
+      comingSoon(channelId, background) +
         (postElsewhere || canPostHere(interaction) ? "" : "\n⚠️ I can't send messages in this channel yet. Ask an admin to allow it before then, or the recap won't show up."),
     );
   } else if (postElsewhere) {
@@ -317,8 +320,8 @@ export async function postDueYearlyWrapped(env, { now = Date.now() } = {}) {
   if (!row) return 0;
 
   try {
-    const { text } = await buildOrQueue(env, { guildId: row.guild_id, year: row.year, channelId: row.channel_id });
-    if (text) await postRecap(env, row.channel_id, text);
+    const { text, background } = await buildOrQueue(env, { guildId: row.guild_id, year: row.year, channelId: row.channel_id });
+    await postRecap(env, row.channel_id, text ?? comingSoon(row.channel_id, background));
   } catch (err) {
     console.error(`Scheduled Yearly Wrapped for ${row.channel_id} failed:`, err);
   }

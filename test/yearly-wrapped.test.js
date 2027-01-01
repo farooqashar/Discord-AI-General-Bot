@@ -417,7 +417,7 @@ test("a big server is read in full over several cron runs, then the recap is pos
   const calls = mockServer(t, { ...big, ai: () => ({ headline: "What a year", funniest_index: -1 }) });
   await yearlyWrapped({ ...interaction(), app_permissions: "0" }, runtime);
   const ack = calls.find((c) => c.method === "PATCH").body.content;
-  assert.match(ack, /Reading all 9,000 messages .* in <#general> in about 15 minutes/);
+  assert.match(ack, /will post in <#general> in about 15 minutes\. I'm reading all 9,000 messages first/);
   assert.match(ack, /can't send messages in this channel yet/);
 
   await yearlyWrapped(interaction(), runtime);
@@ -452,7 +452,10 @@ test("a scheduled recap for a big server is queued and posted in its channel", a
   assert.equal(await postDueYearlyWrapped(runtime), 0);
   db.sqlite.prepare("INSERT INTO yearly_wrapped_schedules (channel_id, guild_id, send_at) VALUES ('news', 'g', 1)").run();
   for (let i = 0; i < 3; i++) await runScheduledPosts(runtime);
-  const [post] = calls.filter((c) => c.hostname === "discord.com" && c.method === "POST");
+  const [notice, post, ...rest] = calls.filter((c) => c.hostname === "discord.com" && c.method === "POST");
+  assert.equal(rest.length, 0);
+  assert.match(notice.pathname, /channels\/news\/messages/);
+  assert.match(notice.body.content, /will post in <#news> in about 10 minutes/);
   assert.match(post.pathname, /channels\/news\/messages/);
   assert.match(post.body.content, /\*\*5,000\*\* messages/);
 });
@@ -463,7 +466,7 @@ test("when search is down, a big server is still read in full", async (t) => {
   const { all, ...big } = longServer(5000);
   const calls = mockServer(t, { ...big, search: () => Response.json({}, { status: 500 }), ai: () => ({ funniest_index: -1 }) });
   await yearlyWrapped(interaction(), runtime);
-  assert.match(calls.find((c) => c.method === "PATCH").body.content, /Reading every message .* when it's ready/);
+  assert.match(calls.find((c) => c.method === "PATCH").body.content, /will post in <#general> when it's ready.* reading every message/);
   for (let i = 0; i < 2; i++) await continueYearlyWrapped(runtime);
   assert.match(calls.find((c) => c.hostname === "discord.com" && c.method === "POST").body.content, /\*\*5,000\*\* messages/);
 });
