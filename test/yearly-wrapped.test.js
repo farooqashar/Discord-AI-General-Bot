@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildYearlyWrapped, postDueYearlyWrapped, yearlyWrapped } from "../src/commands/yearly-wrapped.js";
+import { monthRanges } from "../src/commands/yearly-search.js";
 import { runScheduledPosts } from "../src/index.js";
 import { sqliteD1 } from "./fake-d1.js";
 
@@ -25,7 +26,7 @@ const interaction = (options = [], permissions = "0") => ({
   data: { name: "yearly-wrapped", options },
 });
 
-function mockServer(t, { general = [], news = [], ai, page, post } = {}) {
+function mockServer(t, { general = [], news = [], ai, page, post, search } = {}) {
   const calls = [];
   const now = Date.now();
   const latest = snowAt(now);
@@ -50,6 +51,9 @@ function mockServer(t, { general = [], news = [], ai, page, post } = {}) {
         { id: "news", type: 5, last_message_id: snowAt(now + 1) },
         { id: "staff", type: 0, last_message_id: latest, permission_overwrites: [{ id: "g", type: 0, deny: String(1n << 10n) }] },
       ]);
+    }
+    if (pathname.endsWith("/messages/search")) {
+      return search ? search(searchParams) : Response.json({ total_results: general.length + news.length, messages: [] });
     }
     if (pathname.endsWith("/channels/general/messages")) return Response.json(page ? page(searchParams) : general);
     if (pathname.endsWith("/channels/news/messages")) return Response.json(news);
@@ -208,6 +212,120 @@ test("oversized AI output is shortened and a most-reacted pick isn't linked twic
   assert.match(content, /Most reacted:\*\*.*https:\/\/discord\.com\/channels\/g\/general\/1/);
   assert.doesNotMatch(content, /Funniest/);
   assert.equal(content.split("\n").filter((line) => line.startsWith("• ")).length, 3);
+});
+
+const snowTime = (id) => Number((BigInt(id) >> 22n) + 1420070400000n);
+
+/** A server with 1,000 messages a month in 2024, too big to read in full: ashar 60%, sunny 40%; general 70%, news 30%. */
+function bigServer({ hit = {} } = {}) {
+  const queries = [];
+  const search = (q) => {
+    queries.push(q);
+    const months = (snowTime(q.get("max_id")) - snowTime(q.get("min_id"))) / (30.5 * 86400000);
+    const channels = q.getAll("channel_id");
+    let total = Math.round(months) * 1000;
+    if (q.get("author_id")) total *= q.get("author_id") === "1" ? 0.6 : 0.4;
+    if (channels.length === 1) total *= channels[0] === "general" ? 0.7 : 0.3;
+    const at = snowTime(q.get("max_id")) - 1000;
+    const found = Array.from({ length: q.get("limit") === "25" ? 25 : 1 }, (_, i) => [
+      message(`hit-${at}-${i}`, at - i, `chat ${i}`, i % 5 < 3 ? "ashar" : "sunny", {
+        channel_id: i % 10 < 7 ? "general" : "news",
+        author: { id: i % 5 < 3 ? "1" : "2", username: i % 5 < 3 ? "ashar" : "sunny" },
+        ...hit,
+      }),
+    ]);
+    return Response.json({ total_results: total, messages: found, doing_deep_historical_index: false });
+  };
+  const page = (q) => {
+    const at = snowTime(q.get("around"));
+    return [message(`page-${at}`, at, `middle of ${new Date(at).getUTCMonth()}`, "sunny", {
+      author: { id: "2", username: "sunny" },
+      reactions: [{ count: 1 + new Date(at).getUTCMonth(), emoji: { name: "🎉" } }],
+    })];
+  };
+  return { search, page, queries };
+}
+
+test("a server too big to read gets whole-year totals from search and quotes from every month", async (t) => {
+  const { queries, ...big } = bigServer();
+  let prompt;
+  const calls = mockServer(t, { ...big, ai: (body) => {
+    prompt = JSON.parse(body.messages[0].content);
+    return { funniest_index: -1 };
+  } });
+  const content = await buildYearlyWrapped(env, { ...server, year: 2024 });
+  assert.match(content, /\*\*12,000\*\* messages from \*\*2\+\*\* people/);
+  assert.match(content, /Top contributors:\*\* ashar \(7,200\), sunny \(4,800\)/);
+  assert.match(content, /Busiest channels:\*\* <#general> \(8,400\), <#news> \(3,600\)/);
+  assert.match(content, /By month:\*\* Jan: 1,000 · Feb: 1,000 · .* · Dec: 1,000/);
+  assert.match(content, /Most reacted:\*\* "middle of 11"/);
+  assert.match(content, /come from a sample of 312 messages/);
+  assert.doesNotMatch(content, /Partial/);
+  assert.equal(new Set(prompt.messages.map((m) => m.month)).size, 12);
+  // Only public channels are ever searched, and bots are left out of every total shown.
+  assert.ok(queries.every((q) => q.getAll("channel_id").length && !q.getAll("channel_id").includes("staff")));
+  assert.ok(queries.slice(1).every((q) => q.get("author_type") === "user"));
+  assert.ok(calls.length <= 45, `${calls.length} requests`);
+});
+
+test("search results from threads or other channels are never quoted", async (t) => {
+  const { queries, ...big } = bigServer({ hit: { channel_id: "private-thread", content: "secret" } });
+  let prompts = 0;
+  const calls = mockServer(t, { ...big, ai: () => { prompts++; return { funniest_index: 0 }; } });
+  const content = await buildYearlyWrapped(env, { ...server, year: 2024 });
+  assert.doesNotMatch(content, /secret|private-thread/);
+  assert.ok(!calls.some((c) => c.pathname.includes("private-thread")));
+  assert.equal(prompts, 0);
+});
+
+test("search waits once for Discord's index, then falls back to reading recent history", async (t) => {
+  let searches = 0;
+  const calls = mockServer(t, {
+    general: [message("1", Date.now() - 60000, "Hello")],
+    ai: () => ({ funniest_index: -1 }),
+    search: () => {
+      searches++;
+      return Response.json({ message: "Index not yet available", code: 110000, retry_after: 0.5 }, { status: 202 });
+    },
+  });
+  const content = await buildYearlyWrapped(env, server);
+  assert.equal(searches, 2);
+  assert.match(content, /\*\*1\*\* message from \*\*1\*\* person/);
+  assert.ok(calls.some((c) => c.pathname.endsWith("/channels/general/messages")));
+});
+
+test("rate limits can't push a big recap past Cloudflare's 50 requests", async (t) => {
+  const { queries, ...big } = bigServer();
+  let n = 0;
+  const limited = () => Response.json({ retry_after: 0.001 }, { status: 429 });
+  const calls = mockServer(t, {
+    ...big,
+    search: (q) => (++n % 2 ? limited() : big.search(q)),
+    ai: () => ({ funniest_index: -1 }),
+  });
+  await yearlyWrapped(interaction([{ name: "year", value: 2024 }]), env);
+  assert.ok(calls.length <= 50, `${calls.length} requests`);
+  const reply = calls.find((c) => c.method === "PATCH").body.content;
+  assert.match(reply, /\*\*12,000\*\* messages/);
+});
+
+test("months are split at local midnight, across clock changes", () => {
+  const ranges = monthRanges(new Date("2026-02-10T12:00:00Z"), new Date("2026-04-02T00:00:00Z"), "America/New_York");
+  assert.deepEqual(ranges.map((r) => [new Date(r.start).toISOString(), new Date(r.end).toISOString()]), [
+    ["2026-02-10T12:00:00.000Z", "2026-03-01T05:00:00.000Z"],
+    ["2026-03-01T05:00:00.000Z", "2026-04-01T04:00:00.000Z"],
+    ["2026-04-01T04:00:00.000Z", "2026-04-02T00:00:00.000Z"],
+  ]);
+});
+
+test("a link that doesn't fit is dropped from a quote rather than cut", async (t) => {
+  mockServer(t, {
+    general: [message("1", Date.now() - 60000, `Our album https://example.com/${"a".repeat(330)}`, "ashar", { reactions: [{ count: 1, emoji: { name: "😂" } }] })],
+    ai: () => ({ funniest_index: -1 }),
+  });
+  const content = await buildYearlyWrapped(env, server);
+  assert.match(content, /"Our album…"/);
+  assert.doesNotMatch(content, /example\.com/);
 });
 
 test("a quiet year skips the AI call", async (t) => {

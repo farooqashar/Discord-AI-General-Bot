@@ -80,15 +80,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * Call the Discord REST API. Uses the bot token unless `auth: false`
  * (interaction webhooks are authorized by their token in the URL).
  * With `timeoutMs`, the whole call, rate-limit waits included, gives up after
- * that long. Failures carry Discord's HTTP `status` and JSON error `code`.
+ * that long. `onRequest` runs before every request, retries included, and can
+ * throw to stop. Failures carry Discord's HTTP `status` and JSON error `code`.
  */
-export async function discordApi(env, path, { method = "GET", body, auth = true, timeoutMs } = {}) {
+export async function discordApi(env, path, { method = "GET", body, auth = true, timeoutMs, onRequest } = {}) {
   const headers = { "Content-Type": "application/json" };
   if (auth) headers.Authorization = `Bot ${env.DISCORD_TOKEN}`;
   const signal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
   const deadline = timeoutMs ? Date.now() + timeoutMs : Infinity;
 
   for (let attempt = 0; attempt < 3; attempt++) {
+    onRequest?.();
     const res = await fetch(`${API}${path}`, {
       method,
       headers,
